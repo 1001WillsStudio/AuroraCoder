@@ -568,9 +568,9 @@ def test_get_memory_extraction_config_resolves_a_real_model_under_the_provider_f
         cfg = get_memory_extraction_config()
         assert cfg == {
             "provider_id": "opencode",
-            "base_url": "https://opencode.ai/zen/go/v1",
+            "base_url": "https://opencode.ai/inference/go/openai/v1",
             "api_key": "",
-            "model": "deepseek-v4-flash",
+            "model": "deepseek-v4.1-flash",
         }
 
         # An explicit extraction_provider must be a provider *family* id

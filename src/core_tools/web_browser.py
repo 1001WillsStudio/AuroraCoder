@@ -20,6 +20,7 @@ from markdownify import markdownify as md
 from bs4 import BeautifulSoup
 from openai import OpenAI
 
+from .. import opencode_go
 from ..config import (
     DOCKER_MODE, proxy_host, proxy_port,
     WEB_MAX_MARKDOWN_LENGTH, WEB_FETCH_TIMEOUT_S,
@@ -219,13 +220,15 @@ def _summarize_with_secondary_model(markdown_content: str, prompt: str) -> str:
     )
 
     sec_cfg = _get_web_secondary_config()
+    base_url = opencode_go.chat_base_url(sec_cfg["base_url"])
     try:
         client = OpenAI(
-            base_url=sec_cfg["base_url"],
+            base_url=base_url,
             api_key=sec_cfg["api_key"],
         )
         response = client.chat.completions.create(
-            model=sec_cfg["model_name"],
+            model=opencode_go.chat_model(base_url, sec_cfg["model_name"]),
+            extra_headers=opencode_go.chat_headers(base_url),
             messages=[
                 {"role": "system", "content": system_msg},
                 {"role": "user", "content": user_msg},

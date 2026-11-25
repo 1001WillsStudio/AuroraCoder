@@ -47,6 +47,7 @@ from typing import Any, Dict, List, Optional
 from openai import OpenAI
 
 from gateway.provider_registry import get_memory_extraction_config
+from src import opencode_go
 from memory.schema import MemoryItem
 from memory.ops.judge_io import (
     call_judge, CONSOLIDATION_PLAN_TOOL, CONSOLIDATION_PLAN_SCHEMA,
@@ -272,6 +273,9 @@ def _merge_and_decay_world_memories() -> Dict[str, int]:
         if not corpus:
             return {"merged": 0, "deleted": 0}  # nothing to judge
         client = OpenAI(base_url=cfg["base_url"], api_key=cfg["api_key"])
+        headers = opencode_go.chat_headers(cfg["base_url"])
+        if headers:
+            client = client.with_options(default_headers=headers)
         # Same reason the write-pass injects now: every recency/staleness/ttl/
         # deadline judgment the DELETE rule makes resolves against "now", and
         # without it the judge sees timestamps but not how long ago any are.

@@ -8,6 +8,8 @@ from pathlib import Path
 import os
 import sys
 
+from .opencode_go import BASE_URL as OPENCODE_GO_BASE_URL
+
 
 # ---------------------------------------------------------------------------
 # Data directory — all runtime data (conversation logs, training data, etc.)
@@ -50,8 +52,8 @@ MODEL_PROVIDERS = {
     },
     "opencode": {
         "id": "opencode",
-        "name": "OpenCode",
-        "base_url": "https://opencode.ai/zen/go/v1",
+        "name": "OpenCode Go",
+        "base_url": OPENCODE_GO_BASE_URL,
         "api_key": os.environ.get("OPENCODE_API_KEY", ""),
         "extra_body": None,
     },
@@ -73,7 +75,7 @@ PROVIDER_DEFAULT_MODELS = {
     ],
     "opencode": [
         {"id": "deepseek-v4-pro", "name": "OpenCode DS V4 Pro"},
-        {"id": "deepseek-v4-flash", "name": "OpenCode DS V4 Flash"},
+        {"id": "deepseek-v4.1-flash", "name": "OpenCode DS V4.1 Flash"},
     ],
     "nvidia": [
         {"id": "deepseek-ai/DeepSeek-V4-Pro", "name": "NVIDIA DS V4 Pro"},

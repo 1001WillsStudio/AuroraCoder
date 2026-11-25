@@ -28,6 +28,7 @@ from fastapi.responses import JSONResponse, StreamingResponse, FileResponse
 
 from pydantic import BaseModel, Field
 
+from src import opencode_go
 from src.config import WORKSPACE_DIR
 from src.code_sandbox import shell, WORKSPACE
 from src.history_reference import HistoryBatch, HistoryList, HistoryReference, HistorySearch
@@ -1092,11 +1093,16 @@ async def discover_models(base_url: str = "", api_key: str = "", provider_id: st
         base_url = base_url or r.get("base_url", "")
         api_key = api_key or r.get("api_key", "")
 
-    url = base_url.rstrip("/")
-    if not url.endswith("/v1"):
-        url += "/v1"
-    url += "/models"
-    headers = {"Authorization": f"Bearer {api_key}"}
+    is_go = opencode_go.is_go_url(base_url)
+    if is_go:
+        url = opencode_go.MODELS_URL
+        headers = {}
+    else:
+        url = base_url.rstrip("/")
+        if not url.endswith("/v1"):
+            url += "/v1"
+        url += "/models"
+        headers = {"Authorization": f"Bearer {api_key}"}
     try:
         async with httpx.AsyncClient(timeout=15.0) as client:
             resp = await client.get(url, headers=headers)
@@ -1107,13 +1113,19 @@ async def discover_models(base_url: str = "", api_key: str = "", provider_id: st
             # them in settings.provider_models so the backend can use the
             # model's actual context window / max output instead of the
             # hardcoded defaults in src/config.py.
-            models = sorted(
-                [{"id": m.get("id"),
-                  "context_length": m.get("context_length"),
-                  "max_completion_tokens": m.get("max_completion_tokens")}
-                 for m in data.get("data", []) if isinstance(m, dict) and m.get("id")],
-                key=lambda x: x["id"],
-            )
+            models = []
+            for model in data.get("data", []):
+                if not isinstance(model, dict) or not model.get("id"):
+                    continue
+                if is_go and model.get("type", "chat") != "chat":
+                    continue
+                limits = (model.get("limit") or {}) if is_go else {}
+                models.append({
+                    "id": model["id"],
+                    "context_length": limits.get("context", model.get("context_length")),
+                    "max_completion_tokens": limits.get("output", model.get("max_completion_tokens")),
+                })
+            models.sort(key=lambda model: model["id"])
             return {"models": models, "total": len(models)}
     except httpx.HTTPStatusError as e:
         detail = e.response.text[:500] if e.response else str(e)

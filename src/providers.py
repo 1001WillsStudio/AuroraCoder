@@ -17,6 +17,7 @@ from typing import Dict
 import httpx
 from openai import OpenAI
 
+from . import opencode_go
 from .config import MODEL_PROVIDERS, DEFAULT_PROVIDER, PROVIDER_DEFAULT_MODELS, DATA_DIR
 
 logger = logging.getLogger(__name__)
@@ -75,11 +76,11 @@ def _resolve_base_url(provider_id: str, default_val: str) -> str:
     # 1) Check custom_providers first
     cp = _get_custom_provider(provider_id)
     if cp and cp.get("base_url", "").strip():
-        return cp["base_url"].strip()
+        return opencode_go.chat_base_url(cp["base_url"].strip())
     # 2) Check provider_overrides
     settings = _load_settings()
     override = settings.get("provider_overrides", {}).get(provider_id, {}).get("base_url", "")
-    return override or default_val
+    return opencode_go.chat_base_url(override or default_val)
 
 
 def _resolve_model(provider_id: str, default_val: str) -> str:

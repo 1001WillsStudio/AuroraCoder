@@ -67,6 +67,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from openai import OpenAI
 
 from gateway.provider_registry import get_memory_extraction_config
+from src import opencode_go
 from gateway.task_instruction_display import (
     TASK_INSTRUCTION_START,
     extract_task_instruction,
@@ -477,6 +478,9 @@ def _run_write_pass(
             return []
 
         client = OpenAI(base_url=cfg["base_url"], api_key=cfg["api_key"])
+        headers = opencode_go.chat_headers(cfg["base_url"], conversation_id)
+        if headers:
+            client = client.with_options(default_headers=headers)
         transcript = _transcript_to_text(messages)
 
         repo = get_repository()

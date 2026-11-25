@@ -21,6 +21,7 @@ try:
 except ImportError:
     SDKTransportError = TransportError
 
+from . import opencode_go
 from .tool_definitions import get_tool_definitions
 from .core_tools.tool_store_client import get_toolstore_tools_prompt
 from .config import (
@@ -170,6 +171,9 @@ def generate_chat_responses_stream_native(
         defaults = PROVIDER_DEFAULT_MODELS.get(provider_id, [])
         model_name = defaults[0]["id"] if defaults else "deepseek-chat"
 
+    base_url = config.get("base_url", "")
+    model_name = opencode_go.chat_model(base_url, model_name)
+    extra_headers = opencode_go.chat_headers(base_url, conversation_id)
     extra_body = config.get("extra_body")
 
     # Context window & max output — use the real per-model limits captured
@@ -277,6 +281,8 @@ def generate_chat_responses_stream_native(
         # Add extra_body if provider requires it (e.g., NVIDIA thinking mode)
         if extra_body:
             api_kwargs["extra_body"] = extra_body
+        if extra_headers:
+            api_kwargs["extra_headers"] = extra_headers
         
         # ── Call the LLM ────────────────────────────────────────────────
         assistant_message = {"role": "assistant", "content": "", "reasoning_content": ""}
