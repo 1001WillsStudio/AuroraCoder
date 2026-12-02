@@ -181,6 +181,41 @@ async def test_new_post_to_the_old_chat_cannot_replace_a_saved_waiting_successor
     assert store.pending_continuations(str(tmp_path)) == [pending]
 
 
+@pytest.mark.asyncio
+async def test_turn_admission_rechecks_the_successor_after_waiting_for_cancellation(tmp_path, monkeypatch):
+    store = ConversationStore(tmp_path)
+    source = store.create_conversation()
+    before = str(uuid4())
+    store.update_status(source, "running", accepted_turn_id=before)
+    store.save_messages(source, [{"role": "user", "content": "Keep the exact original turn."}])
+    successor = None
+
+    class Request:
+        async def json(self):
+            return {"conversation_id": source, "message": "A new late turn."}
+
+    async def finish_during_cancel(cid):
+        nonlocal successor
+        await asyncio.sleep(0)
+        successor = store.publish_continuation(cid, source_turn_id=before, receipt="published-during-cancel",
+                                               workspace=str(tmp_path), prompt="Continue the original turn.",
+                                               provider="fixture", options={})
+
+    async def unexpected_dispatch(_stream, _body):
+        pass
+
+    monkeypatch.setattr(routes, "store", store)
+    monkeypatch.setattr(routes, "active_streams", {})
+    monkeypatch.setattr(routes, "_cancel_active_stream", finish_during_cancel)
+    monkeypatch.setattr(routes, "_proxy_backend_stream", unexpected_dispatch)
+    with pytest.raises(routes.HTTPException) as error:
+        await routes.proxy_chat(Request(), uuid4())
+    assert error.value.status_code == 409
+    assert error.value.detail["conversation_id"] == successor
+    assert store.get_metadata(source)["accepted_turn_id"] == before
+    assert store.pending_continuations(str(tmp_path)) == [successor]
+
+
 def test_goal_recovers_after_ownership_move_but_before_worker_claim(tmp_path, monkeypatch):
     store = ConversationStore(tmp_path)
     source = store.create_conversation()
