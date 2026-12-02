@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { Target } from 'lucide-react'
 import useLanguage from '../hooks/useLanguage'
-import { listGoals, readGoal, readTask, resumeGoal, saveNewGoal } from '../services/api'
+import { listGoals, pauseGoal, readGoal, readTask, resumeGoal, saveNewGoal } from '../services/api'
 import { newConversationId } from '../utils/uuid'
 import { TaskCard } from './TaskChecklist'
 import GoalActivity from './GoalActivity'
@@ -176,6 +176,10 @@ export default function GoalDirectory({ conversationId, onOpenConversation, onVi
               refresh(value => value + 1)
               onOpenConversation(result.conversation_id)
             })}>{t('goal.run')}</button>}
+            {detail.status === 'active' && <button type="button" disabled={busy} onClick={() => mutate(async () => {
+              await pauseGoal(detail)
+              refresh(value => value + 1)
+            })}>{t('goal.pause')}</button>}
           </div>
         </> : !error && <p role="status">{t('goal.loading')}</p>)}
         {editor && <form className="goal-directory-editor" onSubmit={save}>

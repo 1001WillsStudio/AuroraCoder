@@ -19,10 +19,12 @@ CLI = Path(__file__).resolve().parents[1] / "npm-package" / "cli.js"
 def test_packaged_goal_cli_uses_current_owner_and_waits_across_a_new_chat():
     calls = []
     creation_chat = "33be5c72-fae9-4a0e-9004-9722f2d45af8"
+    run_id = "a003d472-40ea-4d7f-a194-bbb205301c19"
     tasks = [
         {"id": "fixture-goal", "revision": 7, "conversation_id": "chat-original", "status": "paused"},
         {"id": "fixture-goal", "revision": 8, "conversation_id": "chat-original", "status": "active"},
         {"id": "fixture-goal", "revision": 9, "conversation_id": "chat-successor", "status": "completed"},
+        {"id": "fixture-goal", "revision": 10, "conversation_id": "chat-successor", "status": "active", "active_run_id": run_id},
     ]
 
     class Gateway(BaseHTTPRequestHandler):
@@ -44,7 +46,10 @@ def test_packaged_goal_cli_uses_current_owner_and_waits_across_a_new_chat():
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             calls.append(("POST", self.path, self.headers.get("Authorization"), body))
-            self.reply({"conversation_id": "chat-original"})
+            if self.path.endswith("/pause"):
+                self.reply({"task": {"id": "fixture-goal", "status": "paused"}})
+            else:
+                self.reply({"conversation_id": "chat-original"})
 
         def do_PUT(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -72,6 +77,9 @@ def test_packaged_goal_cli_uses_current_owner_and_waits_across_a_new_chat():
             waited = invoke("wait", "--goal", "fixture-goal", "--timeout", "2", "--interval", "100")
             assert waited.returncode == 0, waited.stderr
             assert json.loads(waited.stdout)["task"]["conversation_id"] == "chat-successor"
+            paused = invoke("pause", "--goal", "fixture-goal")
+            assert paused.returncode == 0, paused.stderr
+            assert json.loads(paused.stdout)["task"]["status"] == "paused"
         finally:
             server.shutdown()
             thread.join()
@@ -84,4 +92,7 @@ def test_packaged_goal_cli_uses_current_owner_and_waits_across_a_new_chat():
          {"goal_id": "fixture-goal", "revision": 7, "provider": "opencode", "model": "glm-5.3"}),
         ("GET", "/api/goals/fixture-goal", "Bearer fixture-only"),
         ("GET", "/api/goals/fixture-goal", "Bearer fixture-only"),
+        ("GET", "/api/goals/fixture-goal", "Bearer fixture-only"),
+        ("POST", "/api/goals/fixture-goal/pause", "Bearer fixture-only",
+         {"conversation_id": "chat-successor", "revision": 10, "expected_run_id": run_id}),
     ]

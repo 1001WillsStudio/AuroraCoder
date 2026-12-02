@@ -70,6 +70,7 @@ aurora-coder goal create --objective "Verify the release" --criterion "Check the
 aurora-coder goal list --query "release" --status paused
 aurora-coder goal status --goal GOAL_ID
 aurora-coder goal resume --goal GOAL_ID --provider opencode --model glm-5.3
+aurora-coder goal pause --goal GOAL_ID
 aurora-coder goal wait --goal GOAL_ID --timeout 900
 aurora-coder goal activity --goal GOAL_ID
 aurora-coder goal steer --goal GOAL_ID --message "Verify the saved result after the restart."
@@ -81,6 +82,8 @@ Use `--gateway` or `AURORACODER_GATEWAY_URL` to override the default gateway `ht
 `steer` resolves the current active run and returns a receipt for the submitted direction. If it cannot confirm a submission, repeat the command with the same message and the printed `--receipt`, `--chat`, and `--run` values, or query the receipt with `direction`.
 
 `create` saves a paused Goal and returns its ID. If the response is interrupted, retry with the printed `--chat` UUID and the original objective and criteria. The gateway returns the same Goal even after another chat becomes its owner.
+
+`pause` targets the active run or the successor waiting to start. If the Goal changes while the command is running, the gateway returns a conflict and you can inspect the new owner with `status`.
 
 ### Environment Variables
 

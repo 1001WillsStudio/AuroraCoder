@@ -938,6 +938,39 @@ async def get_goal(goal_id: _GoalId):
     return {"task": _goal_snapshot(task)}
 
 
+class GoalPauseRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    conversation_id: str = Field(min_length=1, max_length=128)
+    revision: int = Field(ge=1, strict=True)
+    expected_run_id: uuid.UUID | None = None
+
+
+@app.post("/api/goals/{goal_id}/pause")
+async def pause_goal(goal_id: _GoalId, body: GoalPauseRequest):
+    cid = require_conversation_id(body.conversation_id)
+    async with _turn_admission_lock(cid):
+        task = _visible_goal(goal_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="Goal not found in this workspace.")
+        snapshot = _goal_snapshot(task)
+        expected_run = str(body.expected_run_id) if body.expected_run_id is not None else None
+        if (snapshot["conversation_id"] != cid or snapshot["revision"] != body.revision
+                or snapshot.get("active_run_id") != expected_run):
+            raise HTTPException(status_code=409, detail="The Goal run changed. Reload it before pausing.")
+        if snapshot["status"] == "paused":
+            return {"task": snapshot}
+        if snapshot["status"] != "active":
+            raise HTTPException(status_code=409, detail="Only an active Goal can be paused.")
+        if expected_run is None:
+            if not store.stop_pending_continuation(cid, task.workspace):
+                raise HTTPException(status_code=409, detail="The saved continuation changed. Reload the Goal before pausing.")
+            paused = store.tasks.find(task.id)
+        else:
+            paused = store.tasks.save(task, status="paused", reason="paused")
+            await _cancel_active_stream(cid)
+        return {"task": _goal_snapshot(paused)}
+
+
 @app.get("/api/goals/{goal_id}/activity")
 async def get_goal_activity(goal_id: _GoalId, cursor: Annotated[str | None, Query(max_length=512)] = None,
                             limit: Annotated[int, Query(ge=1, le=100)] = 20):

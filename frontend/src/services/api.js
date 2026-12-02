@@ -394,6 +394,14 @@ export function resumeGoal(goal) {
   })
 }
 
+export function pauseGoal(goal) {
+  return goalResponse(`/goals/${encodeURIComponent(goal.id)}/pause`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ conversation_id: goal.conversation_id, revision: goal.revision,
+      expected_run_id: goal.active_run_id ?? null }),
+  })
+}
+
 export function readHistorySource(reference, signal) {
   const params = new URLSearchParams(reference)
   return goalResponse(`/history/source?${params}`, { signal })

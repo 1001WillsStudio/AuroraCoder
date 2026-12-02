@@ -5,7 +5,7 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 
 from gateway import api, routes, streaming
-from gateway.conversation_store import ConversationStore
+from gateway.conversation_store import ConversationStore, GoalContinuation
 from src.task_checklist import TaskCheckpointUpdate, TaskEdit, TaskResume, TaskStart
 
 
@@ -111,6 +111,52 @@ def test_create_only_replays_the_exact_goal_after_handoff_without_replacing_scop
     monkeypatch.setattr(routes, "task_workspace", lambda: str(tmp_path / "foreign"))
     assert client.put(path, headers=headers, json=request).status_code == 409
     assert reopened.tasks.find(goal["id"]).workspace == str(tmp_path)
+
+
+def test_pause_targets_the_exact_goal_run_and_rejects_an_old_view(tmp_path, monkeypatch):
+    store, client, headers = fixture_gateway(tmp_path, monkeypatch)
+    source = store.create_conversation()
+    goal = store.tasks.edit(source, TaskEdit(objective="Verify the fixture"), str(tmp_path))
+    goal = store.tasks.save(goal, status="active")
+    owner = streaming.ActiveStream(source, task_token="synthetic-run-token", initial_task_progress=goal.progress)
+    routes.active_streams[source] = owner
+    stopped = []
+
+    async def cancel(conversation_id):
+        stopped.append(conversation_id)
+
+    monkeypatch.setattr(routes, "_cancel_active_stream", cancel)
+    path = f"/api/goals/{goal.id}/pause"
+    request = {"conversation_id": source, "revision": goal.revision, "expected_run_id": owner.run_id}
+    assert client.post(path, json=request).status_code == 401
+    for obsolete in ({"conversation_id": str(uuid4())}, {"revision": goal.revision - 1}, {"expected_run_id": str(uuid4())}):
+        assert client.post(path, headers=headers, json={**request, **obsolete}).status_code == 409
+    assert stopped == []
+    assert store.tasks.find(goal.id).status == "active"
+    result = client.post(path, headers=headers, json=request).raise_for_status().json()["task"]
+    assert result["id"] == goal.id and result["status"] == "paused"
+    assert stopped == [source]
+    assert client.post(path, headers=headers, json=request).status_code == 409
+
+
+def test_pause_can_stop_a_saved_goal_successor_before_dispatch(tmp_path, monkeypatch):
+    store, client, headers = fixture_gateway(tmp_path, monkeypatch)
+    source = store.create_conversation()
+    goal = store.tasks.edit(source, TaskEdit(objective="Verify the successor"), str(tmp_path))
+    goal = store.tasks.save(goal, status="active")
+    goal = store.tasks.queue_steering(goal, "Keep the already accepted direction.", str(uuid4()))
+    launch = GoalContinuation(goal.id, goal.revision, "", 0)
+    successor = store.publish_continuation(source, source_turn_id=None, receipt="fixture-handoff", workspace=str(tmp_path),
+                                           prompt="Continue verifying the fixture", provider="fixture", options={}, goal=launch)
+    uri = f"/api/goals/{goal.id}"
+    snapshot = client.get(uri, headers=headers).raise_for_status().json()["task"]
+    assert snapshot["conversation_id"] == successor and snapshot["status"] == "active" and "active_run_id" not in snapshot
+    options = {"conversation_id": successor, "revision": snapshot["revision"]}
+    paused = client.post(uri + "/pause", headers=headers, json=options).raise_for_status().json()["task"]
+    assert paused["status"] == "paused" and paused["id"] == goal.id
+    reopened = ConversationStore(tmp_path / "conversations")
+    assert reopened.claim_continuation(successor, str(tmp_path)) is None
+    assert reopened.get_messages(successor)[-1]["content"] == "Keep the already accepted direction."
 
 
 def test_receipt_is_bound_to_the_submitting_run_and_survives_source_deletion(tmp_path, monkeypatch):

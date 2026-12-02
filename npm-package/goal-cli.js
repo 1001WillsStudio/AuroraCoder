@@ -8,6 +8,7 @@ const OPTIONS = {
   list: new Set(["query", "status", "limit", "cursor"]),
   status: new Set(["goal"]),
   resume: new Set(["goal", "provider", "model"]),
+  pause: new Set(["goal"]),
   wait: new Set(["goal", "timeout", "interval"]),
   activity: new Set(["goal", "cursor", "limit"]),
   steer: new Set(["goal", "message", "receipt", "chat", "run"]),
@@ -22,6 +23,7 @@ const HELP = [
   "aurora-coder goal list [--query TEXT] [--status STATUS] [--limit N] [--cursor TOKEN]",
   "aurora-coder goal status --goal GOAL_ID",
   "aurora-coder goal resume --goal GOAL_ID [--provider PROVIDER] [--model MODEL]",
+  "aurora-coder goal pause --goal GOAL_ID",
   "aurora-coder goal wait --goal GOAL_ID [--timeout SECONDS] [--interval MILLISECONDS]",
   "aurora-coder goal activity --goal GOAL_ID [--cursor TOKEN] [--limit N]",
   "aurora-coder goal steer --goal GOAL_ID --message TEXT",
@@ -223,6 +225,11 @@ async function runGoalCli(argv, env = process.env) {
       if (options.provider) body.provider = options.provider;
       if (options.model) body.model = options.model;
       result = await request(`conversations/${encodeURIComponent(task.conversation_id)}/task/resume`, { method: "POST", body });
+    } else if (command === "pause" && task.status !== "paused") {
+      if (task.status !== "active") throw new Error("Only an active Goal can be paused.");
+      const body = { conversation_id: task.conversation_id, revision: task.revision, expected_run_id: task.active_run_id ?? null };
+      result = await request(`goals/${encodeURIComponent(task.id)}/pause`, { method: "POST", body });
+      if (result.task?.id !== task.id || result.task.status !== "paused") throw new Error("The gateway did not confirm the paused Goal.");
     }
   }
   console.log(JSON.stringify(result, null, 2));
