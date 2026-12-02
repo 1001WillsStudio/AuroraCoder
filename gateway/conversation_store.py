@@ -15,6 +15,7 @@ import uuid
 import threading
 import tempfile
 import logging
+from contextlib import suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, List, Dict, Any
@@ -52,7 +53,9 @@ TERMINAL_STATUSES = frozenset({
 })
 GATEWAY_RESTARTED = "gateway_restarted"
 TURN_WRITE_INTERRUPTED = "turn_write_interrupted"
+CONTINUATION_PENDING = "continuation_pending"
 _PENDING_TURN_ID = "pending_turn_id"
+_PRIVATE_METADATA = frozenset({"accepted_turn_ids", "turn_inputs", "continuation_receipt", "continuation_launch"})
 
 TITLE_MAX_LENGTH = 100
 _CONVERSATION_ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}\Z")
@@ -557,6 +560,9 @@ class ConversationStore:
     def pending_turn_inputs(self, conversation_id: str) -> list[dict]:
         with self._lock:
             inputs = dict(self._index.get(conversation_id, {}).get("turn_inputs", {}))
+        return self._pending_inputs(conversation_id, inputs)
+
+    def _pending_inputs(self, conversation_id: str, inputs: dict) -> list[dict]:
         if not any(inputs.values()):
             return []
         persisted = {message.get(TURN_INPUT_RECEIPT) for message in self.get_messages(conversation_id)}
@@ -671,6 +677,97 @@ class ConversationStore:
             _atomic_write_json(self._index_path(), updated)
             self._index = updated
 
+    def publish_continuation(
+        self, source_id: str, *, source_turn_id: str | None, receipt: str, workspace: str,
+        prompt: str, provider: str | None, options: dict,
+    ) -> str:
+        """Publish one recoverable successor after its transcript is durable."""
+        with self._lock:
+            source = self._index.get(source_id)
+            if (not source or source.get("type") != "user_chat" or source.get("parent_id")
+                    or source.get("accepted_turn_id") != source_turn_id):
+                raise ValueError("The original conversation turn is unavailable.")
+            if source.get("status") == "continued":
+                child = source.get("continued_to")
+                if source.get("continuation_receipt") == receipt and child in self._index:
+                    return child
+                raise ValueError("The source turn already has a different continuation.")
+            if source.get("status") != "running":
+                raise ValueError("Only the current running turn can publish a continuation.")
+
+            successor_id = str(uuid.uuid4())
+            now = datetime.now(timezone.utc).isoformat()
+            inputs = self._pending_inputs(source_id, source.get("turn_inputs", {}))
+            seed = [{"role": "user", "content": prompt, "ts": now},
+                    *[{**message, "ts": now} for message in inputs]]
+            successor = {
+                "id": successor_id, "type": "user_chat", "parent_id": None, "session_id": None,
+                "status": CONTINUATION_PENDING, "provider_id": provider, "title": _extract_title(seed),
+                "created_at": now, "updated_at": now, "continued_from": source_id,
+                "continuation_launch": {"workspace": workspace, "options": options},
+            }
+            previous = {**source, "status": "continued", "continued_to": successor_id,
+                        "continuation_receipt": receipt, "updated_at": now}
+            if inputs:
+                previous["turn_inputs"] = self._released_turn_inputs(source.get("turn_inputs", {}), inputs)
+            updated = {**self._index, source_id: previous, successor_id: successor}
+            raw_path = self._messages_path(successor_id)
+            frontend_path = self._frontend_messages_path(successor_id)
+            try:
+                _atomic_write_json(raw_path, seed)
+                _atomic_write_json(frontend_path, [user_message_for_frontend(row["content"]) for row in seed])
+                _atomic_write_json(self._index_path(), updated)
+            except OSError:
+                for path in (raw_path, frontend_path):
+                    with suppress(OSError):
+                        path.unlink(missing_ok=True)
+                raise
+            self._index = updated
+            return successor_id
+
+    def _pending_launch(self, conversation_id: str, workspace: str) -> dict | None:
+        meta = self._index.get(conversation_id, {})
+        launch = meta.get("continuation_launch")
+        if (meta.get("status") != CONTINUATION_PENDING or not isinstance(launch, dict)
+                or launch.get("workspace") != workspace or not isinstance(launch.get("options"), dict)):
+            return None
+        source = self._index.get(meta.get("continued_from"))
+        if source is not None and source.get("continued_to") != conversation_id:
+            return None
+        return launch
+
+    def pending_continuations(self, workspace: str) -> list[str]:
+        with self._lock:
+            return [cid for cid in self._index if self._pending_launch(cid, workspace) is not None]
+
+    def stop_pending_continuation(self, conversation_id: str, workspace: str) -> bool:
+        with self._lock:
+            if self._pending_launch(conversation_id, workspace) is None:
+                return False
+            stopped = {**self._index[conversation_id], "status": "interrupted"}
+            index = {**self._index, conversation_id: stopped}
+            _atomic_write_json(self._index_path(), index)
+            self._index = index
+            return True
+
+    def claim_continuation(self, conversation_id: str, workspace: str) -> tuple[dict, list[dict]] | None:
+        """Claim one saved successor before dispatch so restart cannot replay it automatically."""
+        with self._lock:
+            launch = self._pending_launch(conversation_id, workspace)
+            if launch is None:
+                return None
+            seed = self.get_messages(conversation_id)
+            if (not seed or any(not isinstance(row, dict) or row.get("role") != "user"
+                                or not isinstance(row.get("content"), str) for row in seed)
+                    or any(not row.get(TURN_INPUT_RECEIPT) for row in seed[1:])):
+                raise ValueError("The saved successor does not have its original input.")
+            updated = {**self._index[conversation_id], "status": "running"}
+            updated.pop("continuation_launch")
+            index = {**self._index, conversation_id: updated}
+            _atomic_write_json(self._index_path(), index)
+            self._index = index
+            return {**launch["options"], "provider": updated.get("provider_id")}, seed
+
     def latest_continuation(self, conversation_id: str) -> str | None:
         with self._lock:
             visited = {conversation_id}
@@ -690,7 +787,7 @@ class ConversationStore:
         with self._lock:
             meta = self._index.get(conversation_id)
             if meta is not None:
-                return {key: value for key, value in meta.items() if key not in {"accepted_turn_ids", "turn_inputs"}}
+                return {key: value for key, value in meta.items() if key not in _PRIVATE_METADATA}
 
     def get_conversation(self, conversation_id: str) -> Dict[str, Any]:
         """Return metadata **and** messages for a single conversation."""
@@ -732,7 +829,7 @@ class ConversationStore:
         """
         with self._lock:
             items = [
-                {key: value for key, value in meta.items() if key not in {"accepted_turn_ids", "turn_inputs"}}
+                {key: value for key, value in meta.items() if key not in _PRIVATE_METADATA}
                 for meta in self._index.values()
             ]
 

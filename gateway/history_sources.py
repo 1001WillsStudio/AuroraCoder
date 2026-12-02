@@ -90,7 +90,8 @@ def search_history(store: ConversationStore, source: str, workspace: str, reques
 def read_history(store: ConversationStore, source: str | None, workspace: str, reference: HistoryReference,
                  transcripts: dict[str, list[tuple[str, str]]]) -> dict:
     cid = reference.conversation_id
-    if cid == source or not visible_chat(store, cid, workspace):
+    meta = visible_chat(store, cid, workspace) if cid != source else None
+    if not meta:
         raise HistoryUnavailable("The saved conversation is unavailable.")
     if cid not in transcripts:
         transcripts[cid] = _public_messages(store, cid)
@@ -104,5 +105,6 @@ def read_history(store: ConversationStore, source: str | None, workspace: str, r
         raise HistoryChanged("The offset is beyond this exact message.")
     end = min(reference.offset + reference.max_chars, len(text))
     return {"conversation_id": cid, "index": reference.index, "anchor": reference.anchor, "role": role,
+            "title": meta.get("title") or "",
             "text": text[reference.offset:end], "offset": reference.offset, "total_chars": len(text),
             "next_offset": end if end < len(text) else None}

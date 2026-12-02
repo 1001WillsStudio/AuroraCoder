@@ -608,47 +608,63 @@ def _record_task_terminal_jobs(stream: ActiveStream, messages: list[dict], prior
 async def _start_continuation(source: ActiveStream, prompt: str, messages: list[dict], options: dict) -> None:
     """Persist an ordinary chat handoff before dispatching its successor."""
     cid = source.conversation_id
-    provider = source.provider
     user_msg = _continuation_message(messages, prompt)
-    inputs = store.pending_turn_inputs(cid)
-    new_cid = store.create_conversation(provider_id=provider)
-    store.save_messages(new_cid, [{"role": "user", "content": user_msg}, *inputs])
-    store.save_frontend_messages(new_cid, [{"role": "user", "content": user_msg}])
-    for pending in inputs:
-        store.seed_frontend_user_message(new_cid, pending["content"])
+    execution = {key: options[key] for key in ("provider_id", "model", "max_iterations") if key in options}
+    receipt = hashlib.sha256(json.dumps([source.turn_id, user_msg, source.provider, execution], sort_keys=True).encode()).hexdigest()
     store.save_messages(cid, messages)
-    store.mark_continued(cid, new_cid, inputs=inputs)
+    new_cid = store.publish_continuation(cid, source_turn_id=source.turn_id, receipt=receipt, workspace=task_workspace(),
+                                         prompt=user_msg, provider=source.provider, options=execution)
     source.new_conversation_id = new_cid
 
     # The finalizer skips continued chats, so distill the saved source here.
     _memory_ops_executor.submit(_run_session_end_memory_ops, cid, "user_chat", "continued")
 
-    body = {
-        **{key: options[key] for key in ("provider_id", "model", "max_iterations") if key in options},
-        "conversation_id": new_cid,
-        "message": user_msg,
-        "provider": provider,
-    }
-    successor = ActiveStream(
-        conversation_id=new_cid,
-        provider=provider,
-        task_token=secrets.token_urlsafe(32),
-    )
-    body.update(task_token=successor.task_token, accept_turn_inputs=True)
-    if inputs:
-        successor.task_request = inputs[-1]["content"]
-        body.update(
-            messages=[{"role": "user", "content": user_msg}, *inputs[:-1]],
-            message=inputs[-1]["content"], message_receipt=inputs[-1][TURN_INPUT_RECEIPT],
-        )
-    else:
-        body["task_state"] = {"status": "conversation_handoff"}
+    try:
+        await launch_saved_continuation(new_cid)
+    except (OSError, ValueError):
+        logger.exception("Could not claim the saved continuation %s", new_cid)
 
+
+async def launch_saved_continuation(conversation_id: str) -> bool:
     async with _streams_lock:
-        active_streams[new_cid] = successor
+        if conversation_id in active_streams:
+            return False
+        claim = store.claim_continuation(conversation_id, task_workspace())
+        if claim is None:
+            return False
+        options, seed = claim
+        successor = ActiveStream(
+            conversation_id=conversation_id, provider=options.get("provider"), task_token=secrets.token_urlsafe(32),
+        )
+        body = {**options, "conversation_id": conversation_id, "message": seed[-1]["content"],
+                "task_token": successor.task_token, "accept_turn_inputs": True}
+        if len(seed) > 1:
+            successor.task_request = seed[-1]["content"]
+            body.update(messages=seed[:-1], message_receipt=seed[-1][TURN_INPUT_RECEIPT])
+        else:
+            body["task_state"] = {"status": "conversation_handoff"}
+        active_streams[conversation_id] = successor
+        successor.task = asyncio.create_task(_proxy_backend_stream(successor, body))
+        return True
 
-    successor.task = asyncio.create_task(_proxy_backend_stream(successor, body))
-    logger.info("[proxy] Started continuation %s from %s", new_cid[:8], cid[:8])
+
+async def recover_saved_continuations() -> None:
+    """Give saved, undispatched successors their launch after gateway restart."""
+    while True:
+        pending = store.pending_continuations(task_workspace())
+        if pending:
+            try:
+                async with httpx.AsyncClient(timeout=3, trust_env=False) as client:
+                    response = await client.get(f"{BACKEND_URL}/api/health", headers=backend_auth_headers())
+                if response.is_success and response.json().get("shell_alive"):
+                    for cid in pending:
+                        try:
+                            await launch_saved_continuation(cid)
+                        except (OSError, ValueError):
+                            logger.exception("Could not recover saved continuation %s", cid)
+            except (httpx.HTTPError, ValueError):
+                pass
+        await asyncio.sleep(1 if pending else 3)
 
 # ============================================================================
 # Backend Proxy — background task
@@ -735,7 +751,7 @@ async def _proxy_backend_stream(stream: ActiveStream, request_body: dict):
                                 _finish_task_segment(stream, raw_msgs, prior_tool_ids)
                                 edata["status"] = stream.status
 
-                            if (etype == "messages" and edata.get("status") == "completed"
+                            if (etype == "messages" and edata.get("status") == "completed" and not stopping
                                     and stream.conv_type == "user_chat" and not stream.task_active
                                     and not stream.new_conversation_id and request_body.get("tools") not in {
                                         "read_only", "gap_investigation", "memory_maintenance",

@@ -84,7 +84,19 @@ async def _startup_sync():
         logger.warning("Backend not reachable at startup — will sync on first request")
 
     from memory.ops.gap_scheduler import run_periodic_gap_sweep
+    from gateway.streaming import recover_saved_continuations
     asyncio.create_task(run_periodic_gap_sweep())
+    app.state.continuation_recovery = asyncio.create_task(recover_saved_continuations())
+
+
+async def _stop_continuation_recovery():
+    recovery = getattr(app.state, "continuation_recovery", None)
+    if recovery is not None:
+        recovery.cancel()
+        await asyncio.gather(recovery, return_exceptions=True)
+
+
+app.router.add_event_handler("shutdown", _stop_continuation_recovery)
 
 
 app.add_middleware(

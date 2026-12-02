@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field
 class HistoryList(BaseModel):
     model_config = ConfigDict(extra="forbid")
     limit: int = Field(default=12, ge=1, le=30, strict=True)
-    before: str | None = Field(default=None, max_length=100)
+    before: str | None = Field(default=None, max_length=128)
 
 
 class HistorySearch(BaseModel):
@@ -17,7 +17,7 @@ class HistorySearch(BaseModel):
 
 class HistoryReference(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    conversation_id: str = Field(min_length=1, max_length=100)
+    conversation_id: str = Field(min_length=1, max_length=128)
     index: int = Field(ge=0, strict=True)
     anchor: str = Field(pattern=r"^msg1:[a-f0-9]{32}$")
     offset: int = Field(default=0, ge=0, strict=True)

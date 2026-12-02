@@ -38,7 +38,7 @@ try:
 except ImportError:
     ConfigManager = None
 
-from gateway.conversation_store import store, frontend_messages_for_status, messages_for_retry, require_conversation_id
+from gateway.conversation_store import CONTINUATION_PENDING, store, frontend_messages_for_status, messages_for_retry, require_conversation_id
 from gateway.goal_directory import page_goals
 from gateway.history_sources import HistoryChanged, HistoryUnavailable, list_history, read_history, search_history, visible_chat
 from gateway.task_checklist import TaskChecklist, TaskConflict
@@ -254,6 +254,8 @@ async def _start_chat_turn(request: Request, body: dict, t0: float, t1: float, *
                            after_current_turn: bool = False):
     conversation_id = body["conversation_id"]
     cid_tag = conversation_id[:8]
+    if (store.get_metadata(conversation_id) or {}).get("status") == CONTINUATION_PENDING:
+        raise HTTPException(status_code=409, detail="The saved continuation is waiting to start.")
     if conversation_id not in active_streams:
         store.recover_turn_write(conversation_id)
     receipt_retry = body.pop("retry_receipt", False) is True
@@ -454,6 +456,23 @@ def _subscribe_to_stream(stream: ActiveStream, request: Request, *, replay_lates
 async def resume_stream(conversation_id: str, request: Request, turn_id: uuid.UUID | None = None):
     """Attach to an in-progress stream (mid-stream resume)."""
     if turn_id is None:
+        if (store.get_metadata(conversation_id) or {}).get("status") == CONTINUATION_PENDING:
+            async def follow_pending():
+                while (store.get_metadata(conversation_id) or {}).get("status") == CONTINUATION_PENDING:
+                    if await request.is_disconnected():
+                        return
+                    yield ": waiting for the saved continuation\n\n"
+                    await asyncio.sleep(0.5)
+                try:
+                    response = _resume_conversation_stream(conversation_id, request)
+                except HTTPException:
+                    yield _format_sse("done", {"conversation_id": conversation_id, "status": "interrupted"})
+                    return
+                async for event in response.body_iterator:
+                    yield event
+
+            return StreamingResponse(follow_pending(), media_type="text/event-stream",
+                                     headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
         return _resume_conversation_stream(conversation_id, request)
     async with _turn_admission_lock(conversation_id):
         return _resume_conversation_stream(conversation_id, request, turn_id=str(turn_id))
@@ -520,6 +539,7 @@ async def cancel_conversation_stream(conversation_id: str):
     """
     task_cid = None
     async with _turn_admission_lock(conversation_id):
+        store.stop_pending_continuation(conversation_id, task_workspace())
         task = store.tasks.get(conversation_id)
         stream = active_streams.get(conversation_id)
         if task and task.status == "active" and (not stream or stream.task_active):
@@ -603,7 +623,7 @@ async def batch_chat_history(conversation_id: str, body: HistoryBatch, request: 
 
 @app.get("/api/history/source")
 async def read_history_source(
-    conversation_id: Annotated[str, Query(min_length=1, max_length=100)],
+    conversation_id: Annotated[str, Query(min_length=1, max_length=128)],
     index: Annotated[int, Query(ge=0)],
     anchor: Annotated[str, Query(pattern=r"^msg1:[a-f0-9]{32}$")],
     offset: Annotated[int, Query(ge=0)] = 0,
