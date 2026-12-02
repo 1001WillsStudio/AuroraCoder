@@ -1,5 +1,6 @@
 """The agent and authenticated desktop read the same exact saved history."""
 
+import httpx
 from fastapi.testclient import TestClient
 
 from gateway import api, routes, streaming
@@ -92,3 +93,22 @@ def test_history_tools_only_advertise_in_a_gateway_bound_user_turn():
     assert {"search_conversations", "read_conversation", "read_conversation_batch", "list_conversations"} <= names
     assert {rule["function"]["name"] for rule in detached.schemas()} == {"start_task"}
     assert "unavailable" in detached.call("search_conversations", {"query": "fixture"})
+
+
+def test_tool_validation_names_the_nested_field_without_echoing_input(monkeypatch):
+    tools = AgentTaskTools("fixture", "fixture-token", None, accept_turn_inputs=True)
+
+    def invalid(*_args, **kwargs):
+        assert kwargs["trust_env"] is False
+        return httpx.Response(422, json={"detail": [{
+            "loc": ["body", "references", 0, "anchor"], "type": "string_pattern_mismatch",
+            "input": "private fixture input", "ctx": {"hint": "private fixture hint"},
+        }]})
+
+    monkeypatch.setattr(httpx, "post", invalid)
+    reply = tools.call("read_conversation_batch", {"references": []})
+    assert "references.0.anchor (string_pattern_mismatch)" in reply
+    assert "private fixture" not in reply
+    assert "private fixture" not in tools.call("start_task", {})
+    monkeypatch.setattr(httpx, "post", lambda *_args, **_kwargs: httpx.Response(502, text="<html>local gateway</html>"))
+    assert tools.call("start_task", {}) == "Task operation failed: HTTP 502"

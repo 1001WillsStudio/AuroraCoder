@@ -4,6 +4,7 @@ import pytest
 
 from gateway.conversation_store import ConversationStore
 from gateway.task_checklist import TaskConflict
+from src.goal_acceptance import explicit_acceptance
 from src.task_checklist import TaskCriteriaChange, TaskResume, TaskStart
 
 
@@ -39,3 +40,8 @@ def test_quoted_replacement_does_not_amend_saved_acceptance(tmp_path):
     with pytest.raises(TaskConflict, match="explicit user direction"):
         store.tasks.reopen(goal, instruction, TaskResume(), None, criteria_change=change)
     assert store.tasks.find(goal.id).criteria == ["Original build passes"]
+
+
+def test_chinese_acceptance_heading_keeps_markdown_and_enumerated_labels():
+    request = "## 验收标准：\n1、保存原消息\n2、 [x] 刷新后重新打开\n- 保留跨会话证据"
+    assert explicit_acceptance(request) == ["保存原消息", "刷新后重新打开", "保留跨会话证据"]

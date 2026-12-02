@@ -5,11 +5,11 @@ from collections.abc import Iterator
 
 
 _HEADING = re.compile(
-    r"^ {0,3}(?:#{1,6}[ \t]+)?(?:acceptance criteria|验收条件)\s*[:：]?(?:[ \t]+#+)?[ \t]*$",
+    r"^ {0,3}(?:#{1,6}[ \t]+)?(?:acceptance criteria|验收条件|验收标准|验收项)\s*[:：]?(?:[ \t]+#+)?[ \t]*$",
     re.IGNORECASE,
 )
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-_ITEM = re.compile(r"^ {0,3}(?:[-*+•]|[0-9]+[.)])[ \t]+(.+)$")
+_ITEM = re.compile(r"^ {0,3}(?:(?:[-*+•]|[0-9]+[.)])[ \t]+|[0-9]+、[ \t]*)(.+)$")
 _CHECKBOX = re.compile(r"^\[[ xX]\](?:[ \t]+|$)")
 
 

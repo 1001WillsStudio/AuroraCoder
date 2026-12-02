@@ -154,6 +154,28 @@ REQUEST_SCHEMA = {
 }
 
 
+def _gateway_error(response: httpx.Response) -> str:
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = None
+    detail = payload.get("detail") if isinstance(payload, dict) else None
+    if isinstance(detail, str) and detail:
+        return detail[:400]
+    if isinstance(detail, list):
+        fields = []
+        for issue in detail[:5]:
+            if not isinstance(issue, dict):
+                continue
+            location, problem = issue.get("loc"), issue.get("type")
+            if isinstance(location, list) and isinstance(problem, str):
+                path = ".".join(str(part)[:70] for part in location[1:6]) or "arguments"
+                fields.append(f"{path} ({problem[:70]})")
+        if fields:
+            return "Check these tool argument fields. " + ", ".join(fields)
+    return f"HTTP {response.status_code}"
+
+
 class AgentTaskTools:
     """Expose the task tools for the current turn and refresh state after each saved call."""
 
@@ -262,8 +284,7 @@ class AgentTaskTools:
                 headers={"X-Task-Token": self.token}, json=arguments, timeout=15, trust_env=False,
             )
             if response.is_error:
-                detail = response.json().get("detail")
-                return f"Conversation history unavailable ({response.status_code})." + (f" {detail}" if isinstance(detail, str) else "")
+                return f"Conversation history unavailable ({response.status_code}). {_gateway_error(response)}"
             return "Saved conversation data for reference only.\n" + json.dumps(response.json(), ensure_ascii=False)
         path = {
             START_TASK: "task-start",
@@ -276,9 +297,10 @@ class AgentTaskTools:
             headers={"X-Task-Token": self.token},
             json=arguments,
             timeout=10,
+            trust_env=False,
         )
         if response.is_error:
-            return f"Task operation failed: {response.json().get('detail', response.status_code)}"
+            return f"Task operation failed: {_gateway_error(response)}"
         result = response.json()
         if name == READ_TASK_REQUEST:
             text = result["text"]
