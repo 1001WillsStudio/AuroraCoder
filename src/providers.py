@@ -14,8 +14,7 @@ import logging
 import os
 from typing import Dict
 
-import httpx
-from openai import OpenAI
+from openai import OpenAI, Timeout
 
 from . import opencode_go
 from .config import MODEL_PROVIDERS, DEFAULT_PROVIDER, PROVIDER_DEFAULT_MODELS, DATA_DIR
@@ -220,7 +219,7 @@ class ProviderManager:
                 self._clients[provider_id] = OpenAI(
                     base_url=base_url,
                     api_key=api_key,
-                    timeout=httpx.Timeout(300.0, connect=30.0),
+                    timeout=Timeout(300.0, connect=30.0),
                 )
                 logger.info(
                     "[ProviderManager] Loaded client: %s (%s)",

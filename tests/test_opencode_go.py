@@ -34,6 +34,8 @@ def test_saved_settings_show_replacement_without_changing_credentials(tmp_path, 
     with mgr.get_client("opencode") as upstream:
         assert str(upstream.base_url).rstrip("/") == opencode_go.BASE_URL
         assert upstream.api_key == "fixture-secret"
+        assert upstream.timeout.connect == 30.0
+        assert upstream.timeout.read == 300.0
 
     client = TestClient(app)
     result = client.get("/api/settings").json()
