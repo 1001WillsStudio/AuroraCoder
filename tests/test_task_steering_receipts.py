@@ -1,4 +1,5 @@
 import asyncio
+import json
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -10,6 +11,36 @@ from gateway.api import app
 from gateway.conversation_store import ConversationStore
 from src.message_provenance import TURN_INPUT_RECEIPT
 from src.task_checklist import TaskResume, TaskStart
+
+
+@pytest.mark.asyncio
+async def test_goal_run_notice_arrives_once_when_the_stream_acquires_its_goal():
+    class Subscriber:
+        async def is_disconnected(self):
+            return False
+
+    stream = streaming.ActiveStream("fixture-chat", task_token="fixture-token")
+    queue = asyncio.Queue()
+    stream.subscribers.append(queue)
+    events = streaming._subscriber_sse(stream, queue, Subscriber())
+    queue.put_nowait(("messages", {"status": "running"}))
+    assert (await anext(events)).startswith("event: messages\n")
+
+    stream.goal_id = "fixture-goal"
+    queue.put_nowait(("messages", {"status": "running"}))
+    queue.put_nowait(("delta", {"status": "running"}))
+    notice = await anext(events)
+    assert notice.startswith("event: goal_run\n")
+    assert json.loads(notice.splitlines()[1].removeprefix("data: ")) == {
+        "conversation_id": stream.conversation_id, "goal_id": stream.goal_id, "run_id": stream.run_id,
+    }
+    assert (await anext(events)).startswith("event: messages\n")
+    assert (await anext(events)).startswith("event: delta\n")
+    await events.aclose()
+
+    reconnected = streaming._subscriber_sse(stream, asyncio.Queue(), Subscriber(), replay_latest=True)
+    assert await anext(reconnected) == notice
+    await reconnected.aclose()
 
 
 @pytest.mark.asyncio

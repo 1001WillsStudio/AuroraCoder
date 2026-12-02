@@ -74,6 +74,7 @@ class ActiveStream:
     new_conversation_id: Optional[str] = None   # set when continuation detected
     turn_id: Optional[str] = None
     task_token: Optional[str] = None
+    goal_id: Optional[str] = None
     task_request: Optional[str] = None
     task_request_is_retry: bool = False
     task_options: TaskResume = field(default_factory=TaskResume)
@@ -525,7 +526,7 @@ def start_task_segment(task: TaskChecklist, *, fresh: bool, handoff: str = "", s
     store.update_status(cid, "running", accepted_turn_id=None)
     stream = ActiveStream(
         conversation_id=cid, provider=provider, task_token=secrets.token_urlsafe(32),
-        initial_task_progress=task.progress,
+        goal_id=task.id, initial_task_progress=task.progress,
     )
     try:
         tree = generate_workspace_tree_text(WORKSPACE) if not prior else ""
@@ -670,7 +671,7 @@ def _register_saved_continuation(conversation_id: str) -> bool:
     task = store.tasks.get(conversation_id) if options.get("task_state") else None
     successor = ActiveStream(
         conversation_id=conversation_id, provider=options.get("provider"), task_token=secrets.token_urlsafe(32),
-        initial_task_progress=task.progress if task else None,
+        goal_id=task.id if task else None, initial_task_progress=task.progress if task else None,
     )
     body = {**options, "conversation_id": conversation_id, "message": seed[-1]["content"],
             "task_token": successor.task_token, "accept_turn_inputs": True}
@@ -975,6 +976,13 @@ def _persist_finished_stream(stream: ActiveStream, persist_status: str) -> None:
 # ============================================================================
 
 _SSE_KEEPALIVE = ": keepalive\n\n"
+
+
+def _goal_run_event(stream: ActiveStream) -> str | None:
+    if not stream.goal_id or stream.finished or stream.new_conversation_id or stream.cancel_event.is_set():
+        return None
+    return _format_sse("goal_run", {"conversation_id": stream.conversation_id, "goal_id": stream.goal_id,
+                                    "run_id": stream.run_id})
 _KEEPALIVE_INTERVAL = 8  # Send keepalive every 8 timeouts (≈16 seconds)
 
 
@@ -992,6 +1000,9 @@ async def _subscriber_sse(
     are sent periodically to prevent proxy/browser connection timeouts.
     """
     try:
+        goal_run = _goal_run_event(stream)
+        if goal_run:
+            yield goal_run
         # Replay: always send a proper "messages" event with the latest
         # frontend messages so the subscriber gets the current state,
         # regardless of what the actual last SSE event type was.
@@ -1024,6 +1035,8 @@ async def _subscriber_sse(
                 if event is None:
                     break
                 etype, edata = event
+                if goal_run is None and (goal_run := _goal_run_event(stream)):
+                    yield goal_run
                 yield _format_sse(etype, edata)
                 idle_ticks = 0
             except asyncio.TimeoutError:

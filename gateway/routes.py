@@ -411,6 +411,7 @@ async def _start_chat_turn(request: Request, body: dict, t0: float, t1: float, *
                     body.update(task.options.model_dump(exclude_none=True))
                 stream.provider = stream.task_options.provider_id or stream.task_options.provider
                 task = store.tasks.save(task, status="active", reason="", options=stream.task_options)
+                stream.goal_id = task.id
                 stream.initial_task_progress = task.progress
             state = task.prompt_state()
             if task.conversation_id != conversation_id or (retry and task.status == "paused"):
@@ -846,6 +847,7 @@ async def start_agent_task(conversation_id: str, plan: TaskStart, request: Reque
             task = store.tasks.queue_steering(task, message["content"], message[TURN_INPUT_RECEIPT])
     except TaskConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    stream.goal_id = task.id
     stream.initial_task_progress = task.progress
     return {"task_state": task.prompt_state()}
 
@@ -862,6 +864,7 @@ async def reopen_agent_task(conversation_id: str, reopen: TaskReopen, request: R
                                   receipt=stream.turn_id, criteria_change=reopen.criteria_change)
     except TaskConflict as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+    stream.goal_id = task.id
     stream.initial_task_progress = task.progress
     return {"task_state": task.prompt_state()}
 

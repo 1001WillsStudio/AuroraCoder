@@ -134,6 +134,9 @@ async function readConversationEvents(response, callbacks) {
             case 'subagent_event':
               callbacks.onSubagentEvent?.(data)
               break
+            case 'goal_run':
+              callbacks.onGoalRun?.(data)
+              break
             case 'done':
             case 'error':
               if (type === 'done') callbacks.onDone?.(data)
@@ -418,15 +421,20 @@ export function forkConversation(conversationId, { receipt, before, expectedMess
   })
 }
 
-export async function submitTaskSteering(conversationId, { receipt, message, attachedFiles }) {
+export async function submitTaskSteering(conversationId, { receipt, message, attachedFiles, goalId, runId }) {
   const response = await fetch(`${API_BASE}/conversations/${encodeURIComponent(conversationId)}/task/steering`, {
     method: 'POST',
     headers: _headers({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ receipt, message, attached_files: attachedFiles }),
+    body: JSON.stringify({ receipt, message, attached_files: attachedFiles, goal_id: goalId, expected_run_id: runId }),
   })
   const result = await response.json().catch(() => null)
   if (response.ok && result?.receipt === receipt) return 'accepted'
-  if (response.status === 409 && result?.detail?.code === 'no_active_goal') return 'no-goal'
+  if (response.status === 409) {
+    const code = result?.detail?.code
+    if (goalId && ['no_active_goal', 'goal_replaced', 'run_replaced'].includes(code)) return 'stale'
+    if (code === 'no_active_goal') return 'no-goal'
+    if (code === 'receipt_conflict') return 'rejected'
+  }
   if (response.status === 400 || response.status === 422) return 'rejected'
   throw new Error('Could not confirm Goal steering receipt.')
 }

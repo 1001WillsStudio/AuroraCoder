@@ -23,6 +23,7 @@ const ChatInput = forwardRef(({
   queuedInput: localQueuedInput,
   goalSteeringPending,
   goalSteeringReceived,
+  goalSteeringStale,
   onRetrySteering,
   messagesCount,
   onSend,
@@ -310,6 +311,8 @@ const ChatInput = forwardRef(({
       <div className="input-hint">
         {queuedInput
           ? t(goalSteeringPending ? 'task.awaitingReceipt' : 'chat.inputQueued', { msg: queuedPreview() })
+          : goalSteeringStale
+            ? t('task.steeringStale')
           : goalSteeringReceived && isStreaming
             ? t('task.steeringReceived')
           : isStreaming

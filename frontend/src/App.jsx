@@ -342,6 +342,7 @@ function App() {
     setConversationId(id)
   }, [])
 
+  const goalRunRef = useRef(null)
   const chatCallbacks = useCallback((isCurrentView, options = {}) => createStreamCallbacks({
     isCurrentView,
     setMessages, setRawMessages, setConversationId: confirmConversationId, setCanContinue,
@@ -353,6 +354,7 @@ function App() {
     withRetry: true,
     onMessagesRefresh: handleRefreshFiles,
     onFirstSse: () => setSseReceived(true),
+    onGoalRun: (run) => { if (run?.goal_id && run?.run_id) goalRunRef.current = run },
     onStreamEnd: restoreQueuedInput,
     onQueuedInputSent: () => setQueuedInput(null),
     ensureAssistantTail: true,
@@ -452,6 +454,7 @@ function App() {
     // different/unconfigured provider than a normal send.
     const requestedId = cid || newConversationId()
     const turnId = newConversationId()
+    goalRunRef.current = null
     const opts = {
       ...restOptions,
       ...resolveProviderOptions(providers, selectedProvider),
@@ -478,7 +481,7 @@ function App() {
             if (!id) return
             confirmConversationId(id)
             const pending = queuedInputRef.current
-            if (pending && goalSteering.send(id, pending.message, pending.attachedFiles)) {
+            if (pending && goalSteering.send(id, pending.message, pending.attachedFiles, goalRunRef.current)) {
               setQueuedFollowUp(null)
             }
           },
@@ -501,7 +504,7 @@ function App() {
     const cid = conversationIdRef.current || conversationId
     const files = [...attachedFiles]
     if (cid) {
-      if (!goalSteering.send(cid, message, files)) return
+      if (!goalSteering.send(cid, message, files, goalRunRef.current)) return
     } else {
       setQueuedFollowUp({ message, attachedFiles: files })
     }
@@ -1079,6 +1082,7 @@ function App() {
             queuedInput={queuedInput}
             goalSteeringPending={goalSteering.pending}
             goalSteeringReceived={goalSteering.received}
+            goalSteeringStale={goalSteering.stale}
             onRetrySteering={goalSteering.retry}
             messagesCount={messages.length}
             onSend={handleSend}

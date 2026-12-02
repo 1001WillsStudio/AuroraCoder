@@ -9,6 +9,7 @@ The recordings use the production desktop build and gateway, a scripted worker, 
 | [Search and branch saved history](search-and-fork.mp4) | Find a phrase in a saved reply, open the exact source, then fork before a later user message. Reload the fork by its new chat ID. |
 | [Pause and resume one Goal](pause-and-resume-goal.mp4) | Pause the current run after a handoff. The first proof stays visible, and the same Goal resumes and completes the second check. |
 | [Read the original terminal result](original-terminal-result.mp4) | Run a package check once, then open its exact exit code and output in the successor chat. |
+| [Keep an old direction in the draft](stale-goal-direction.mp4) | Pause and resume the Goal while a direction is in flight. The desktop keeps the direction in the old chat's draft. |
 
 ![Saved Goal with both original evidence links](goal-across-chats.jpg)
 
@@ -18,6 +19,7 @@ The recordings use the production desktop build and gateway, a scripted worker, 
 2. In a separate chat, click **Find Goals across chats**, create a Goal with one named criterion per original phrase, and run it. Ask the agent to read and cite the first source before ending its first response, leaving the second check for the continuation. Open **Goal activity**, then reopen the Goal with **Stable Goal link**.
 3. In a saved chat with at least two user messages, click the branch button on the later message. Reload the new chat and confirm that its transcript ends before the selected message. The branch and source share the current workspace files.
 4. From the same gateway, use `aurora-coder goal status --goal GOAL_ID` to inspect the checks and `aurora-coder goal activity --goal GOAL_ID` to read the handoff history. Create or pause a Goal from the CLI and use its receipts to track submitted directions. [CLI usage](../../npm-package/README.md#manage-goals-from-the-terminal)
+5. A desktop direction sent from a running Goal carries the Goal and run IDs from its stream. If the run ends or moves before admission, the desktop restores the direction and attachments to the draft. A retry after a lost response carries the same run, message and receipt.
 
 `tests/test_published_continuation.py` interrupts the worker claim after the Goal owner moves and verifies recovery of the same successor with its evidence, saved options, and queued direction. `tests/test_goal_directory.py` covers an explicit resume before dispatch, including retrying a lost response and pausing the waiting successor. Offline Docker runs killed the gateway before claim and after dispatch, for both automatic handoff and explicit resume. Before claim, the same successor finished the Goal after restart. After dispatch, the Goal stayed paused and the worker received one request. `tests/test_saved_chat_fork.py` checks publication failures, receipt replay, and reuse of the saved fork after source deletion.
 
