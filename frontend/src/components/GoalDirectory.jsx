@@ -124,7 +124,11 @@ export default function GoalDirectory({ conversationId, onOpenConversation, onVi
       return
     }
     mutate(async () => {
-      const address = pendingCreation.current ??= newConversationId()
+      const content = JSON.stringify([objective, criteria])
+      if (pendingCreation.current?.content !== content) {
+        pendingCreation.current = { address: newConversationId(), content }
+      }
+      const { address } = pendingCreation.current
       let saved
       try {
         saved = await saveNewGoal(address, objective, criteria)

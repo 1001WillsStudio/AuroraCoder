@@ -420,7 +420,7 @@ class TaskChecklistStore:
             self._unindex(cid, task.id)
         return updated
 
-    def edit(self, conversation_id: str, edit: TaskEdit, workspace: str) -> TaskChecklist:
+    def edit(self, conversation_id: str, edit: TaskEdit, workspace: str, *, new_goal_id: str | None = None) -> TaskChecklist:
         task = self.get(conversation_id)
         if task and (task.conversation_id != conversation_id or task.status == "active"):
             raise TaskConflict("Pause the task and edit it from its current conversation.")
@@ -443,7 +443,7 @@ class TaskChecklistStore:
             return self.save(task, objective=edit.objective, criteria=criteria, progress=progress, criteria_initialized=True,
                              status="paused", reason="", handoff="", steering="", stalled=0)
         task = TaskChecklist(
-            id=str(uuid.uuid4()), objective=edit.objective, criteria=criteria, workspace=workspace,
+            id=new_goal_id or str(uuid.uuid4()), objective=edit.objective, criteria=criteria, workspace=workspace,
             conversation_ids=[conversation_id], progress=progress, criteria_initialized=True,
         )
         return self._create(task)

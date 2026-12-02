@@ -980,26 +980,37 @@ async def get_task(conversation_id: str, goal_id: _GoalId | None = None):
 
 
 @app.put("/api/conversations/{conversation_id}/task")
-async def edit_task(conversation_id: str, edit: TaskEdit):
+async def edit_task(conversation_id: str, edit: TaskEdit, create_only: bool = False):
     try:
-        uuid.UUID(conversation_id)
+        chat_id = uuid.UUID(conversation_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="Invalid conversation ID.") from exc
+    workspace = task_workspace()
     current = store.tasks.get(conversation_id)
-    if current and current.workspace != task_workspace():
+    if current and current.workspace != workspace:
         raise HTTPException(status_code=409, detail="Edit the task in its original workspace.")
+    goal_id = str(uuid.uuid5(chat_id, "auroracoder-goal-create")) if create_only else None
+    if create_only:
+        if edit.revision is not None:
+            raise HTTPException(status_code=422, detail="Goal creation does not accept an edit revision.")
+        saved = store.tasks.find(goal_id)
+        if (saved and saved.workspace == workspace and _goal_chat(saved.conversation_id)
+                and saved.objective == edit.objective and saved.criteria == list(dict.fromkeys(edit.criteria))):
+            return {"task": saved.public()}
+        if saved or current:
+            raise HTTPException(status_code=409, detail="This creation address belongs to another Goal or request.")
     _task_for_conversation(conversation_id)
     if conversation_id in active_streams:
         raise HTTPException(status_code=409, detail="Wait for the conversation to stop before editing.")
-    try:
-        conv = store.get_conversation(conversation_id)
-    except KeyError:
+    metadata = store.get_metadata(conversation_id)
+    if metadata is None:
         store.create_conversation(conversation_id=conversation_id)
-    else:
-        if conv["type"] != "user_chat":
-            raise HTTPException(status_code=409, detail="A task needs a main conversation.")
+    elif metadata["type"] != "user_chat" or (create_only and metadata.get("parent_id")):
+        raise HTTPException(status_code=409, detail="A task needs a main conversation.")
+    elif create_only and store.get_messages(conversation_id):
+        raise HTTPException(status_code=409, detail="Create a Goal with a new conversation address.")
     try:
-        task = store.tasks.edit(conversation_id, edit, task_workspace())
+        task = store.tasks.edit(conversation_id, edit, workspace, new_goal_id=goal_id)
     except TaskConflict as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return {"task": task.public()}

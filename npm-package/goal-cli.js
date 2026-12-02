@@ -4,6 +4,7 @@ const { setTimeout: delay } = require("node:timers/promises");
 const { randomUUID } = require("node:crypto");
 
 const OPTIONS = {
+  create: new Set(["objective", "criterion", "chat"]),
   list: new Set(["query", "status", "limit", "cursor"]),
   status: new Set(["goal"]),
   resume: new Set(["goal", "provider", "model"]),
@@ -17,6 +18,7 @@ const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const HELP = [
   "Manage Goals on a running AuroraCoder gateway.",
   "",
+  "aurora-coder goal create --objective TEXT [--criterion TEXT ...] [--chat UUID]",
   "aurora-coder goal list [--query TEXT] [--status STATUS] [--limit N] [--cursor TOKEN]",
   "aurora-coder goal status --goal GOAL_ID",
   "aurora-coder goal resume --goal GOAL_ID [--provider PROVIDER] [--model MODEL]",
@@ -36,16 +38,27 @@ function parse(command, args) {
     const flag = args[index];
     const value = args[index + 1];
     const key = flag.slice(2);
-    if (!flag.startsWith("--") || !value || value.startsWith("--") || Object.hasOwn(values, key) ||
+    if (!flag.startsWith("--") || !value || value.startsWith("--") || (key !== "criterion" && Object.hasOwn(values, key)) ||
         (key !== "gateway" && !OPTIONS[command].has(key))) {
       throw new Error("Invalid Goal option. See aurora-coder goal --help.");
     }
-    values[key] = value;
+    if (key === "criterion") (values.criterion ??= []).push(value.trim());
+    else values[key] = value;
   }
-  if (command !== "list" && !/^[A-Za-z0-9_-]{1,100}$/.test(values.goal || "")) {
+  if (command !== "list" && command !== "create" && !/^[A-Za-z0-9_-]{1,100}$/.test(values.goal || "")) {
     throw new Error("Provide the exact --goal ID.");
   }
   if (values.status && !STATUSES.has(values.status)) throw new Error("Invalid Goal status.");
+  if (command === "create") {
+    values.objective = (values.objective || "").trim();
+    values.criterion = [...new Set(values.criterion || [])];
+    if (!values.objective || Array.from(values.objective).length > 3000 || values.criterion.length > 20 ||
+        values.criterion.some(item => !item || Array.from(item).length > 500)) {
+      throw new Error("Give a Goal objective of up to 3000 characters and at most 20 nonempty criteria.");
+    }
+    if (values.chat && !UUID.test(values.chat)) throw new Error("Use a UUID for the Goal creation address.");
+    if (values.chat) values.chat = values.chat.toLowerCase();
+  }
   if ((values.receipt || command === "direction") && !UUID.test(values.receipt || "")) {
     throw new Error("Provide a valid --receipt UUID.");
   }
@@ -173,7 +186,18 @@ async function runGoalCli(argv, env = process.env) {
   await login();
   let exit = 0;
   let result;
-  if (command === "list") {
+  if (command === "create") {
+    const chat = options.chat || randomUUID();
+    try {
+      result = await request(`conversations/${chat}/task?create_only=true`, {
+        method: "PUT", body: { objective: options.objective, criteria: options.criterion },
+      });
+      if (!result.task?.id) throw new Error("The gateway did not confirm a Goal.");
+    } catch (error) {
+      if (error.status && error.status < 500) throw error;
+      throw new Error(`Could not confirm the saved Goal. Retry with --chat ${chat} and the same objective and criteria.`);
+    }
+  } else if (command === "list") {
     const params = new URLSearchParams();
     if (options.query) params.set("q", options.query);
     if (options.status) params.set("status", options.status);

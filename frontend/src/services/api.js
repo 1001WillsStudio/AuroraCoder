@@ -382,7 +382,7 @@ export function getGoalActivity(goalId, cursor, signal) {
 }
 
 export function saveNewGoal(conversationId, objective, criteria) {
-  return goalResponse(`/conversations/${encodeURIComponent(conversationId)}/task`, {
+  return goalResponse(`/conversations/${encodeURIComponent(conversationId)}/task?create_only=true`, {
     method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ objective, criteria }),
   })
 }

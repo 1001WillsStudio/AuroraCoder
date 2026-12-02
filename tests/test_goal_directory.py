@@ -87,6 +87,32 @@ def test_exact_goal_tracks_successor_across_reopen_and_rejects_stale_resume(tmp_
     assert client.get(route, headers=headers).status_code == 404
 
 
+def test_create_only_replays_the_exact_goal_after_handoff_without_replacing_scope(tmp_path, monkeypatch):
+    store, client, headers = fixture_gateway(tmp_path, monkeypatch)
+    receipt = str(uuid4())
+    path = f"/api/conversations/{receipt}/task?create_only=true"
+    request = {"objective": "Verify a saved fixture.", "criteria": ["First result", "Second result"]}
+    assert client.put(path, json=request).status_code == 401
+    result = client.put(path, headers=headers, json=request).raise_for_status().json()
+    goal = result["task"]
+    assert goal["id"] != receipt and goal["conversation_id"] == receipt and goal["status"] == "paused"
+    assert client.put(path, headers=headers, json=request).json() == result
+    assert client.put(path, headers=headers, json={**request, "criteria": ["Replacement"]}).status_code == 409
+    assert store.tasks.find(goal["id"]).revision == goal["revision"]
+
+    successor = store.create_conversation()
+    moved = store.tasks.save(store.tasks.find(goal["id"]), conversation_ids=[receipt, successor], status="completed")
+    assert client.delete(f"/api/conversations/{receipt}", headers=headers).status_code == 200
+    reopened = ConversationStore(tmp_path / "conversations")
+    monkeypatch.setattr(routes, "store", reopened)
+    updated = client.put(path, headers=headers, json=request).raise_for_status().json()["task"]
+    assert updated["id"] == moved.id and updated["conversation_id"] == successor and updated["status"] == "completed"
+    assert reopened.get_metadata(receipt) is None
+    monkeypatch.setattr(routes, "task_workspace", lambda: str(tmp_path / "foreign"))
+    assert client.put(path, headers=headers, json=request).status_code == 409
+    assert reopened.tasks.find(goal["id"]).workspace == str(tmp_path)
+
+
 def test_receipt_is_bound_to_the_submitting_run_and_survives_source_deletion(tmp_path, monkeypatch):
     store, client, auth = fixture_gateway(tmp_path, monkeypatch)
     source = store.create_conversation()

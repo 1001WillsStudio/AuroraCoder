@@ -18,6 +18,7 @@ CLI = Path(__file__).resolve().parents[1] / "npm-package" / "cli.js"
 @pytest.mark.skipif(NODE is None, reason="Node is required for the npm CLI")
 def test_packaged_goal_cli_uses_current_owner_and_waits_across_a_new_chat():
     calls = []
+    creation_chat = "33be5c72-fae9-4a0e-9004-9722f2d45af8"
     tasks = [
         {"id": "fixture-goal", "revision": 7, "conversation_id": "chat-original", "status": "paused"},
         {"id": "fixture-goal", "revision": 8, "conversation_id": "chat-original", "status": "active"},
@@ -45,6 +46,11 @@ def test_packaged_goal_cli_uses_current_owner_and_waits_across_a_new_chat():
             calls.append(("POST", self.path, self.headers.get("Authorization"), body))
             self.reply({"conversation_id": "chat-original"})
 
+        def do_PUT(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            calls.append(("PUT", self.path, self.headers.get("Authorization"), body))
+            self.reply({"task": {"id": "fixture-goal", "conversation_id": creation_chat}})
+
     with ThreadingHTTPServer(("127.0.0.1", 0), Gateway) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -56,6 +62,10 @@ def test_packaged_goal_cli_uses_current_owner_and_waits_across_a_new_chat():
                                   capture_output=True, text=True, env=env, timeout=8)
 
         try:
+            created = invoke("create", "--objective", "Verify the fixture", "--criterion", "Read the result",
+                             "--criterion", "Check the marker", "--chat", creation_chat)
+            assert created.returncode == 0, created.stderr
+            assert json.loads(created.stdout)["task"]["id"] == "fixture-goal"
             started = invoke("resume", "--goal", "fixture-goal", "--provider", "opencode", "--model", "glm-5.3")
             assert started.returncode == 0, started.stderr
             assert json.loads(started.stdout) == {"conversation_id": "chat-original"}
@@ -67,6 +77,8 @@ def test_packaged_goal_cli_uses_current_owner_and_waits_across_a_new_chat():
             thread.join()
 
     assert calls == [
+        ("PUT", f"/api/conversations/{creation_chat}/task?create_only=true", "Bearer fixture-only",
+         {"objective": "Verify the fixture", "criteria": ["Read the result", "Check the marker"]}),
         ("GET", "/api/goals/fixture-goal", "Bearer fixture-only"),
         ("POST", "/api/conversations/chat-original/task/resume", "Bearer fixture-only",
          {"goal_id": "fixture-goal", "revision": 7, "provider": "opencode", "model": "glm-5.3"}),
