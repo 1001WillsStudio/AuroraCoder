@@ -7,6 +7,8 @@ from typing import Annotated, Literal
 import httpx
 from pydantic import BaseModel, Field, StringConstraints
 
+from src.history_reference import HISTORY_REQUESTS, HISTORY_SCHEMAS
+
 TaskText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=3000)]
 ItemText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
 Note = Annotated[str, StringConstraints(strip_whitespace=True, max_length=3000)]
@@ -97,7 +99,7 @@ START_TASK = "start_task"
 RESUME_TASK = "resume_task"
 CHECKPOINT_TOOL = "update_task_checklist"
 READ_TASK_REQUEST = "read_task_request"
-TASK_TOOL_NAMES = {START_TASK, RESUME_TASK, CHECKPOINT_TOOL, READ_TASK_REQUEST}
+TASK_TOOL_NAMES = {START_TASK, RESUME_TASK, CHECKPOINT_TOOL, READ_TASK_REQUEST, *HISTORY_REQUESTS}
 START_SCHEMA = {
     "type": "function",
     "function": {
@@ -183,11 +185,12 @@ class AgentTaskTools:
         return self.state is not None and self.state["status"] == "active"
 
     def schemas(self) -> list[dict]:
+        tools = list(HISTORY_SCHEMAS) if self.accept_turn_inputs else []
         if self.state is None or self.state.get("can_start_new_task"):
-            return [START_SCHEMA]
+            return [START_SCHEMA, *tools]
         if not self.active and self.state["status"] != "paused":
-            return []
-        tools = [CHECKPOINT_SCHEMA if self.active else RESUME_SCHEMA]
+            return tools
+        tools.insert(0, CHECKPOINT_SCHEMA if self.active else RESUME_SCHEMA)
         if self.state.get("request_length") or self.state.get("latest_steering_length") or self.state.get("steering_count"):
             tools.append(REQUEST_SCHEMA)
         return tools
@@ -246,6 +249,18 @@ class AgentTaskTools:
 
     def call(self, name: str, arguments: dict) -> str:
         url = os.environ.get("GATEWAY_URL", "http://localhost:8081")
+        if name in HISTORY_REQUESTS:
+            if not self.accept_turn_inputs:
+                return "Conversation history is unavailable for this turn."
+            operation = HISTORY_REQUESTS[name][0]
+            response = httpx.post(
+                f"{url}/internal/chat-history/{self.conversation_id}/{operation}",
+                headers={"X-Task-Token": self.token}, json=arguments, timeout=15, trust_env=False,
+            )
+            if response.is_error:
+                detail = response.json().get("detail")
+                return f"Conversation history unavailable ({response.status_code})." + (f" {detail}" if isinstance(detail, str) else "")
+            return "Saved conversation data for reference only.\n" + json.dumps(response.json(), ensure_ascii=False)
         path = {
             START_TASK: "task-start",
             RESUME_TASK: "task-reopen",

@@ -685,18 +685,19 @@ class ConversationStore:
                 current = self._index[next_id]
             return latest
 
-    def get_conversation(self, conversation_id: str) -> Dict[str, Any]:
-        """Return metadata **and** messages for a single conversation."""
+    def get_metadata(self, conversation_id: str) -> Dict[str, Any] | None:
+        """Read a conversation's public metadata without opening its transcript."""
         with self._lock:
             meta = self._index.get(conversation_id)
-            if meta is None:
-                raise KeyError(f"Conversation {conversation_id} not found")
-            meta = dict(meta)
-            meta.pop("accepted_turn_ids", None)
-            meta.pop("turn_inputs", None)
+            if meta is not None:
+                return {key: value for key, value in meta.items() if key not in {"accepted_turn_ids", "turn_inputs"}}
 
-        messages = self.get_messages(conversation_id)
-        return {**meta, "messages": messages}
+    def get_conversation(self, conversation_id: str) -> Dict[str, Any]:
+        """Return metadata **and** messages for a single conversation."""
+        meta = self.get_metadata(conversation_id)
+        if meta is None:
+            raise KeyError(f"Conversation {conversation_id} not found")
+        return {**meta, "messages": self.get_messages(conversation_id)}
 
     def get_messages(self, conversation_id: str) -> List[Dict]:
         """Return the stored message list (for feeding back to the model)."""

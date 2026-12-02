@@ -20,16 +20,17 @@ import time
 import uuid
 import zipfile
 from pathlib import Path
-from typing import Annotated, Optional, Dict, Any, List
+from typing import Annotated, Optional, Dict, Any, List, Literal
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request, UploadFile, File, Form, Header
+from fastapi import FastAPI, HTTPException, Request, UploadFile, File, Form, Header, Query
 from fastapi.responses import JSONResponse, StreamingResponse, FileResponse
 
 from pydantic import BaseModel, Field
 
 from src.config import WORKSPACE_DIR
 from src.code_sandbox import shell, WORKSPACE
+from src.history_reference import HistoryBatch, HistoryList, HistoryReference, HistorySearch
 from src.message_provenance import TURN_INPUT_RECEIPT
 
 try:
@@ -38,7 +39,9 @@ except ImportError:
     ConfigManager = None
 
 from gateway.conversation_store import store, frontend_messages_for_status, messages_for_retry, require_conversation_id
-from gateway.task_checklist import TaskConflict
+from gateway.goal_directory import page_goals
+from gateway.history_sources import HistoryChanged, HistoryUnavailable, list_history, read_history, search_history, visible_chat
+from gateway.task_checklist import TaskChecklist, TaskConflict
 from src.task_checklist import TaskCheckpointUpdate, TaskEdit, TaskReopen, TaskRequestSlice, TaskResume, TaskStart
 from gateway.settings_store import (
     get_all_settings,
@@ -552,6 +555,65 @@ def _task_stream(conversation_id: str, request: Request) -> ActiveStream:
     return stream
 
 
+def _history_workspace(conversation_id: str, request: Request) -> str:
+    stream = _task_stream(conversation_id, request)
+    workspace = task_workspace()
+    if stream.conv_type != "user_chat" or stream.parent_id or not visible_chat(store, conversation_id, workspace):
+        raise HTTPException(status_code=404, detail="Conversation history is unavailable for this turn.")
+    return workspace
+
+
+def _history_lookup(operation, *args):
+    try:
+        return operation(*args)
+    except HistoryUnavailable as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except HistoryChanged as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.post("/internal/chat-history/{conversation_id}/list")
+async def list_chat_history(conversation_id: str, body: HistoryList, request: Request):
+    workspace = _history_workspace(conversation_id, request)
+    return _history_lookup(list_history, store, conversation_id, workspace, body)
+
+
+@app.post("/internal/chat-history/{conversation_id}/search")
+async def search_chat_history(conversation_id: str, body: HistorySearch, request: Request):
+    workspace = _history_workspace(conversation_id, request)
+    result = await asyncio.to_thread(search_history, store, conversation_id, workspace, body)
+    if _history_workspace(conversation_id, request) != workspace:
+        raise HTTPException(status_code=409, detail="The workspace changed during the search.")
+    return result
+
+
+@app.post("/internal/chat-history/{conversation_id}/read")
+async def read_chat_history(conversation_id: str, body: HistoryReference, request: Request):
+    workspace = _history_workspace(conversation_id, request)
+    return _history_lookup(read_history, store, conversation_id, workspace, body, {})
+
+
+@app.post("/internal/chat-history/{conversation_id}/batch")
+async def batch_chat_history(conversation_id: str, body: HistoryBatch, request: Request):
+    workspace = _history_workspace(conversation_id, request)
+    transcripts = {}
+    return {"messages": [_history_lookup(read_history, store, conversation_id, workspace, reference, transcripts)
+                         for reference in body.references]}
+
+
+@app.get("/api/history/source")
+async def read_history_source(
+    conversation_id: Annotated[str, Query(min_length=1, max_length=100)],
+    index: Annotated[int, Query(ge=0)],
+    anchor: Annotated[str, Query(pattern=r"^msg1:[a-f0-9]{32}$")],
+    offset: Annotated[int, Query(ge=0)] = 0,
+    max_chars: Annotated[int, Query(ge=1, le=3000)] = 1800,
+):
+    reference = HistoryReference(conversation_id=conversation_id, index=index, anchor=anchor,
+                                 offset=offset, max_chars=max_chars)
+    return _history_lookup(read_history, store, None, task_workspace(), reference, {})
+
+
 class TaskSteeringSubmission(BaseModel):
     receipt: uuid.UUID
     message: str = Field(default="", max_length=262144)
@@ -715,16 +777,80 @@ async def save_task_checkpoint(conversation_id: str, progress: TaskCheckpointUpd
 
 def _task_for_conversation(conversation_id: str):
     task = store.tasks.get(conversation_id)
+    if task and (task.workspace != task_workspace() or not _goal_chat(conversation_id)):
+        return None
     if task and task.status == "active" and task.conversation_id not in active_streams:
         return pause_task(conversation_id, "interrupted")
     return task
 
 
+_GoalId = Annotated[str, Field(min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")]
+
+
+def _goal_chat(conversation_id: str) -> dict | None:
+    meta = store.get_metadata(conversation_id)
+    return meta if meta and meta.get("type") == "user_chat" and not meta.get("parent_id") else None
+
+
+def _visible_goal(goal_id: str) -> TaskChecklist | None:
+    task = store.tasks.find(goal_id)
+    return task if task and task.workspace == task_workspace() and _goal_chat(task.conversation_id) else None
+
+
+def _goal_snapshot(task: TaskChecklist) -> dict:
+    snapshot = task.public()
+    if task.status == "active" and task.conversation_id not in active_streams:
+        snapshot.update(status="paused", reason="interrupted")
+    snapshot["chats"] = [{"conversation_id": cid, "title": meta.get("title") or ""}
+                         for cid in task.conversation_ids if (meta := _goal_chat(cid))]
+    return snapshot
+
+
+@app.get("/api/goals")
+async def list_goals(
+    q: Annotated[str, Query(max_length=250)] = "",
+    status: Literal["active", "paused", "completed"] | None = None,
+    limit: Annotated[int, Query(ge=1, le=100)] = 20,
+    cursor: Annotated[str | None, Query(max_length=512)] = None,
+):
+    workspace = task_workspace()
+    query = q.strip().casefold()
+    goals = []
+    for task in store.tasks.list_for_workspace(workspace):
+        meta = _goal_chat(task.conversation_id)
+        if not meta:
+            continue
+        display_status = "paused" if task.status == "active" and task.conversation_id not in active_streams else task.status
+        if (status is not None and status != display_status) or (query and query not in task.objective.casefold()):
+            continue
+        goals.append({"id": task.id, "conversation_id": task.conversation_id, "objective": task.objective,
+                      "status": display_status, "updated_at": meta["updated_at"],
+                      "verified_items": sum(bool(item.evidence) for item in task.progress.items),
+                      "total_items": len(task.progress.items)})
+    try:
+        return page_goals(goals, (workspace, query, status or ""), limit, cursor)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.get("/api/goals/{goal_id}")
+async def get_goal(goal_id: _GoalId):
+    task = _visible_goal(goal_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Goal not found in this workspace.")
+    return {"task": _goal_snapshot(task)}
+
+
 @app.get("/api/conversations/{conversation_id}/task")
-async def get_task(conversation_id: str):
+async def get_task(conversation_id: str, goal_id: _GoalId | None = None):
+    if goal_id is not None:
+        task = _visible_goal(goal_id)
+        if not task or conversation_id not in task.conversation_ids or not _goal_chat(conversation_id):
+            raise HTTPException(status_code=404, detail="Goal not found in this conversation.")
+        return {"task": _goal_snapshot(task)}
     task = _task_for_conversation(conversation_id)
     completed = [saved.public() for saved in store.tasks.list_for_conversation(conversation_id)
-                 if saved.status == "completed" and saved.id != task.id] if task else []
+                 if saved.status == "completed" and saved.workspace == task.workspace and saved.id != task.id] if task else []
     result = {"task": task.public() if task else None}
     if completed:
         result["completed_tasks"] = completed
@@ -737,6 +863,9 @@ async def edit_task(conversation_id: str, edit: TaskEdit):
         uuid.UUID(conversation_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="Invalid conversation ID.") from exc
+    current = store.tasks.get(conversation_id)
+    if current and current.workspace != task_workspace():
+        raise HTTPException(status_code=409, detail="Edit the task in its original workspace.")
     _task_for_conversation(conversation_id)
     if conversation_id in active_streams:
         raise HTTPException(status_code=409, detail="Wait for the conversation to stop before editing.")
@@ -754,8 +883,17 @@ async def edit_task(conversation_id: str, edit: TaskEdit):
     return {"task": task.public()}
 
 
+class GoalResumeRequest(TaskResume):
+    goal_id: _GoalId | None = None
+    revision: int | None = Field(default=None, ge=1, strict=True)
+
+
 @app.post("/api/conversations/{conversation_id}/task/resume")
-async def resume_task(conversation_id: str, options: TaskResume):
+async def resume_task(conversation_id: str, options: GoalResumeRequest):
+    current = store.tasks.get(conversation_id)
+    if options.goal_id is not None and (current is None or current.id != options.goal_id
+                                       or _visible_goal(options.goal_id) is None):
+        raise HTTPException(status_code=404, detail="Goal not found in this conversation.")
     task = _task_for_conversation(conversation_id)
     if not task:
         raise HTTPException(status_code=404, detail="Task not found.")
@@ -764,11 +902,14 @@ async def resume_task(conversation_id: str, options: TaskResume):
     if (task.status != "paused" or task.conversation_id != conversation_id
             or conversation_id in active_streams):
         raise HTTPException(status_code=409, detail="Resume a paused task from its current conversation.")
+    if options.revision is not None and current.revision != options.revision:
+        raise HTTPException(status_code=409, detail="The checklist has changed. Reload it before resuming.")
     try:
         if task.workspace != task_workspace():
             raise TaskConflict("Reopen the task in its original workspace before resuming.")
         progress = task.progress.model_copy(update={"blocker": ""})
-        task = store.tasks.save(task, options=options if options.model_fields_set else task.options,
+        settings = options.model_dump(exclude={"goal_id", "revision"}, exclude_unset=True)
+        task = store.tasks.save(task, options=TaskResume(**settings) if settings else task.options,
                                 progress=progress)
         cid = start_task_segment(task, fresh=task.started, handoff=task.handoff)
     except TaskConflict as exc:

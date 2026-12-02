@@ -1,0 +1,66 @@
+"""The agent and authenticated desktop read the same exact saved history."""
+
+from fastapi.testclient import TestClient
+
+from gateway import api, routes, streaming
+from gateway.conversation_store import ConversationStore
+from src.task_checklist import AgentTaskTools, TaskEdit
+
+
+def test_history_sources_use_only_the_active_user_turn_and_exact_visible_messages(tmp_path, monkeypatch):
+    store = ConversationStore(tmp_path / "conversations")
+    current = store.create_conversation()
+    earlier = store.create_conversation()
+    later = store.create_conversation()
+    worker = store.create_conversation(parent_id=current, conv_type="subagent")
+    foreign = store.create_conversation()
+    store.tasks.edit(foreign, TaskEdit(objective="Foreign task"), str(tmp_path / "other"))
+    store.save_messages(earlier, [
+        {"role": "user", "content": "[TASK INSTRUCTION]\nsecret instructions\n[/TASK INSTRUCTION]\n复盘交付"},
+        {"role": "assistant", "content": "", "reasoning_content": "secret thinking", "tool_calls": [{"id": "tool-1"}]},
+        {"role": "tool", "content": "secret tool output", "tool_call_id": "tool-1"},
+        {"role": "assistant", "content": "复盘交付的结论是桦木标记。", "reasoning_content": "secret thinking"},
+    ])
+    store.save_messages(later, [{"role": "assistant", "content": "复盘交付继续使用松木标记。"}])
+    for cid in (current, worker, foreign):
+        store.save_messages(cid, [{"role": "user", "content": "复盘交付 hidden from the current turn"}])
+    streams = {cid: streaming.ActiveStream(cid, task_token="fixture-token") for cid in (current, worker)}
+    monkeypatch.setattr(routes, "store", store)
+    monkeypatch.setattr(routes, "active_streams", streams)
+    monkeypatch.setattr(routes, "task_workspace", lambda: str(tmp_path))
+    monkeypatch.setattr(api, "AUTH_PASSWORD", "history-fixture")
+    monkeypatch.setattr(api, "_auth_tokens", {})
+    client = TestClient(api.app)
+    token = {"X-Task-Token": "fixture-token"}
+    request = {"query": "复盘交付"}
+    search = f"/internal/chat-history/{current}/search"
+    assert client.post(search, json=request).status_code == 409
+    assert client.post(f"/internal/chat-history/{worker}/search", json=request, headers=token).status_code == 404
+    matches = client.post(search, json=request, headers=token).raise_for_status().json()["matches"]
+    assert [(hit["conversation_id"], hit["role"]) for hit in matches] == [(later, "assistant"), (earlier, "user"), (earlier, "assistant")]
+    assert client.post(search, json={"query": "secret"}, headers=token).raise_for_status().json() == {"matches": []}
+    fields = ("conversation_id", "index", "anchor")
+    later_ref, earlier_ref = [{key: hit[key] for key in fields} for hit in (matches[0], matches[2])]
+    batch = f"/internal/chat-history/{current}/batch"
+    payload = {"references": [earlier_ref, {**later_ref, "max_chars": 4}, earlier_ref]}
+    read = client.post(batch, json=payload, headers=token).raise_for_status().json()["messages"]
+    assert [row["conversation_id"] for row in read] == [earlier, later, earlier]
+    assert read[1]["text"] == "复盘交付" and read[1]["next_offset"] == 4 and read[0] == read[2]
+    assert client.get("/api/history/source", params=earlier_ref).status_code == 401
+    token_response = client.post("/api/auth/login", json={"password": api.AUTH_PASSWORD}).raise_for_status().json()
+    headers = {"Authorization": "Bearer " + token_response["token"]}
+    public = client.get("/api/history/source", params=earlier_ref, headers=headers).raise_for_status().json()
+    assert public == read[0]
+    store.save_messages(earlier, [{"role": "assistant", "content": "The exact message has moved."}])
+    assert client.post(batch, json=payload, headers=token).status_code == 409
+    streams[current].cancel_event.set()
+    assert client.post(batch, json=payload, headers=token).status_code == 409
+
+
+def test_history_tools_only_advertise_in_a_gateway_bound_user_turn():
+    ordinary = AgentTaskTools("fixture", "fixture-token", None, accept_turn_inputs=True)
+    detached = AgentTaskTools("fixture", "fixture-token", None)
+    names = {rule["function"]["name"] for rule in ordinary.schemas()}
+    assert {"search_conversations", "read_conversation", "read_conversation_batch", "list_conversations"} <= names
+    assert {rule["function"]["name"] for rule in detached.schemas()} == {"start_task"}
+    assert "unavailable" in detached.call("search_conversations", {"query": "fixture"})

@@ -180,6 +180,7 @@ class TaskChecklistStore:
     def __init__(self, directory: Path, write_json, read_messages: Callable[[str], list[dict]]):
         self.directory = directory
         self.write_json = write_json
+        self.by_id: dict[str, TaskChecklist] = {}
         self.by_conversation: dict[str, dict[str, TaskChecklist]] = {}
         for path in directory.glob("*.json"):
             try:
@@ -204,11 +205,18 @@ class TaskChecklistStore:
         tasks = self.by_conversation.get(conversation_id, {})
         return max(tasks.values(), key=lambda task: task.generation, default=None)
 
+    def find(self, goal_id: str) -> TaskChecklist | None:
+        return self.by_id.get(goal_id)
+
+    def list_for_workspace(self, workspace: str) -> list[TaskChecklist]:
+        return [task for task in self.by_id.values() if task.workspace == workspace]
+
     def list_for_conversation(self, conversation_id: str) -> list[TaskChecklist]:
         return sorted(self.by_conversation.get(conversation_id, {}).values(),
                       key=lambda task: task.generation, reverse=True)
 
     def _index(self, task: TaskChecklist) -> None:
+        self.by_id[task.id] = task
         for cid in task.conversation_ids:
             self.by_conversation.setdefault(cid, {})[task.id] = task
 
@@ -364,6 +372,9 @@ class TaskChecklistStore:
         return task
 
     def save(self, task: TaskChecklist, **changes) -> TaskChecklist:
+        current = self.find(task.id)
+        if current is None or current.revision != task.revision:
+            raise TaskConflict("The checklist has changed. Reload it before saving.")
         updated = task.model_copy(update={**changes, "revision": task.revision + 1})
         self.write_json(self.directory / f"{updated.id}.json", updated.model_dump())
         self._index(updated)
@@ -441,3 +452,4 @@ class TaskChecklistStore:
             else:
                 (self.directory / f"{task.id}.json").unlink(missing_ok=True)
                 self._unindex(conversation_id, task.id)
+                del self.by_id[task.id]
