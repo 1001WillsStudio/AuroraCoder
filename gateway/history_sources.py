@@ -66,7 +66,41 @@ def list_history(store: ConversationStore, source: str, workspace: str, request:
             "next_before": page[-1]["id"] if len(chats) > request.limit else None}
 
 
+def _matching_multiline(text: str, query: str) -> str | None:
+    """Match a literal line break and return an excerpt of the original text."""
+    needle = query.strip().replace("\r\n", "\n").casefold()
+    if not needle:
+        return None
+    folded = text.replace("\r\n", "\n").casefold()
+    start = folded.find(needle)
+    if start < 0:
+        return None
+    end = start + len(needle)
+    if len(folded) != len(text) or "\r\n" in text:
+        start, end = _original_multiline_span(text, start, end)
+    left = max(0, start - min(64, max(0, 320 - (end - start))))
+    return text[left:left + 320]
+
+
+def _original_multiline_span(text: str, folded_start: int, folded_end: int) -> tuple[int, int]:
+    """Translate a matched span without retaining an offset per character."""
+    folded_offset = 0
+    start = None
+    for index, character in enumerate(text):
+        if character == "\n" and index > 0 and text[index - 1] == "\r":
+            continue
+        crlf = character == "\r" and text[index + 1:index + 2] == "\n"
+        folded_offset += 1 if crlf else len(character.casefold())
+        if start is None and folded_offset > folded_start:
+            start = index
+        if start is not None and folded_offset >= folded_end:
+            return start, index + (2 if crlf else 1)
+    raise ValueError("The matching span is outside the original message.")
+
+
 def _matching_line(text: str, query: str) -> str | None:
+    if "\n" in query:
+        return _matching_multiline(text, query)
     for line in text.splitlines():
         folded = line.casefold()
         start = folded.find(query)

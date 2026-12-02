@@ -23,6 +23,8 @@ The recordings use the production desktop build and gateway, a scripted worker, 
 
 History search keeps newly saved top-level chats in their original workspace, even when gateway instances share a persistent history directory. Opening a saved chat directly still shows its transcript. Older chats keep their existing history behavior.
 
+The agent can search for literal multiline text from a report or traceback. The match stays within a single saved message, and its source link opens the original text with the saved line endings.
+
 `tests/test_published_continuation.py` interrupts the worker claim after the Goal owner moves and verifies recovery of the same successor with its evidence, saved options, and queued direction. `tests/test_goal_directory.py` covers an explicit resume before dispatch, including retrying a lost response and pausing the waiting successor. Offline Docker runs killed the gateway before claim and after dispatch, for both automatic handoff and explicit resume. Before claim, the same successor finished the Goal after restart. After dispatch, the Goal stayed paused and the worker received one request. `tests/test_saved_chat_fork.py` checks publication failures, receipt replay, and reuse of the saved fork after source deletion.
 
 ```bash
