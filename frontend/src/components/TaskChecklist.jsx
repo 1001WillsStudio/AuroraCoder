@@ -2,9 +2,10 @@ import { useEffect, useState } from 'react'
 import { Check, ChevronDown, ChevronRight, Circle } from 'lucide-react'
 import useLanguage from '../hooks/useLanguage'
 import { readTask } from '../services/api'
+import { historySourcePath } from '../utils/historySource'
 import '../styles/task-checklist.css'
 
-export default function TaskChecklist({ conversationId, isStreaming, onOpenConversation }) {
+export default function TaskChecklist({ conversationId, isStreaming, onOpenConversation, hiddenGoalId }) {
   const { t } = useLanguage()
   const [snapshot, setSnapshot] = useState(null)
   const task = snapshot?.task
@@ -32,16 +33,18 @@ export default function TaskChecklist({ conversationId, isStreaming, onOpenConve
     }
   }, [conversationId, active, isStreaming])
 
-  if (!task) return null
+  const visible = task && task.id !== hiddenGoalId
+  const previous = (snapshot?.completed_tasks || []).filter(item => item.id !== hiddenGoalId)
+  if (!visible && !previous.length) return null
 
   return (
     <section className="task-checklist" aria-label={t('task.title')}>
-      <TaskCard key={task.id} task={task} conversationId={conversationId}
-        onOpenConversation={onOpenConversation} initiallyExpanded />
-      {!!snapshot.completed_tasks?.length && (
+      {visible && <TaskCard key={task.id} task={task} conversationId={conversationId}
+        onOpenConversation={onOpenConversation} initiallyExpanded />}
+      {!!previous.length && (
         <details className="task-checklist-history">
-          <summary>{t('task.history')} ({snapshot.completed_tasks.length})</summary>
-          {snapshot.completed_tasks.map(completed => (
+          <summary>{t('task.history')} ({previous.length})</summary>
+          {previous.map(completed => (
             <TaskCard key={completed.id} task={completed} conversationId={conversationId}
               onOpenConversation={onOpenConversation} />
           ))}
@@ -51,7 +54,7 @@ export default function TaskChecklist({ conversationId, isStreaming, onOpenConve
   )
 }
 
-function TaskCard({ task, conversationId, onOpenConversation, initiallyExpanded = false }) {
+export function TaskCard({ task, conversationId, onOpenConversation, initiallyExpanded = false }) {
   const { t } = useLanguage()
   const [expanded, setExpanded] = useState(initiallyExpanded)
   const items = task.progress.items
@@ -76,18 +79,31 @@ function TaskCard({ task, conversationId, onOpenConversation, initiallyExpanded 
       {expanded && (
         <div className="task-checklist-details">
           <ul>
-            {items.map(item => (
-              <li key={item.text}>
+            {items.map(item => {
+              const source = historySourcePath(task.evidence_sources?.[item.text])
+              return <li key={item.text}>
                 {item.evidence ? <Check className="task-checklist-check" size={16} /> : <Circle size={13} />}
                 <div>
                   <div>{item.text}</div>
                   {item.evidence && <small>{item.evidence}</small>}
+                  {source && <a href={source} target="_blank" rel="noreferrer">{t('history.openSource')}</a>}
                 </div>
               </li>
-            ))}
+            })}
           </ul>
           {task.status !== 'completed' && task.progress.checkpoint && <p>{task.progress.checkpoint}</p>}
           {task.progress.blocker && <p className="task-checklist-notice">{task.progress.blocker}</p>}
+          {task.chats?.length > 1 && (
+            <ol className="goal-chat-chain" aria-label={t('goal.chats')}>
+              {task.chats.map((chat, index) => (
+                <li key={chat.conversation_id}>
+                  <button type="button" onClick={() => onOpenConversation(chat.conversation_id)}>
+                    {chat.title || `${t('goal.chat')} ${index + 1}`}
+                  </button>
+                </li>
+              ))}
+            </ol>
+          )}
         </div>
       )}
       {task.reason && task.reason !== 'paused' && (

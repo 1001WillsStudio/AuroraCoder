@@ -134,6 +134,9 @@ async function readConversationEvents(response, callbacks) {
             case 'subagent_event':
               callbacks.onSubagentEvent?.(data)
               break
+            case 'goal_run':
+              callbacks.onGoalRun?.(data)
+              break
             case 'done':
             case 'error':
               if (type === 'done') callbacks.onDone?.(data)
@@ -227,9 +230,10 @@ export async function streamChat(message, conversationId, callbacks, signal, exi
     if (headerCid) onConversationId?.(headerCid)
     
     if (!response.ok) {
-      if (response.status === 409 && requestOptions.retry_receipt) {
+      if (response.status === 409) {
         const result = await response.json().catch(() => ({}))
-        if (typeof result.detail === 'string') throw new Error(result.detail)
+        if (result.detail?.code === 'conversation_workspace_conflict') throw new Error(result.detail.message)
+        if (requestOptions.retry_receipt && typeof result.detail === 'string') throw new Error(result.detail)
       }
       const error = new Error(`HTTP error! status: ${response.status}`)
       if (response.status !== 502 && response.status !== 504) throw error
@@ -355,15 +359,83 @@ export async function readTask(conversationId, signal) {
   return response.json()
 }
 
-export async function submitTaskSteering(conversationId, { receipt, message, attachedFiles }) {
+async function goalResponse(path, options = {}) {
+  const response = await fetch(`${API_BASE}${path}`, { ...options, headers: _headers(options.headers) })
+  if (!response.ok) {
+    const error = new Error(`Goal request failed (${response.status})`)
+    error.status = response.status
+    throw error
+  }
+  return response.json()
+}
+
+export function listGoals({ query = '', status = '', cursor }, signal) {
+  const params = new URLSearchParams({ q: query })
+  if (status) params.set('status', status)
+  if (cursor) params.set('cursor', cursor)
+  return goalResponse(`/goals?${params}`, { signal })
+}
+
+export function readGoal(goalId, signal) {
+  return goalResponse(`/goals/${encodeURIComponent(goalId)}`, { signal })
+}
+
+export function getGoalActivity(goalId, cursor, signal) {
+  const query = cursor ? `?${new URLSearchParams({ cursor })}` : ''
+  return goalResponse(`/goals/${encodeURIComponent(goalId)}/activity${query}`, { signal })
+}
+
+export function saveNewGoal(conversationId, objective, criteria) {
+  return goalResponse(`/conversations/${encodeURIComponent(conversationId)}/task?create_only=true`, {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ objective, criteria }),
+  })
+}
+
+export function resumeGoal(goal) {
+  return goalResponse(`/conversations/${encodeURIComponent(goal.conversation_id)}/task/resume`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ goal_id: goal.id, revision: goal.revision }),
+  })
+}
+
+export function pauseGoal(goal) {
+  return goalResponse(`/goals/${encodeURIComponent(goal.id)}/pause`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ conversation_id: goal.conversation_id, revision: goal.revision,
+      expected_run_id: goal.active_run_id ?? null }),
+  })
+}
+
+export function readHistorySource(reference, signal) {
+  const params = new URLSearchParams(reference)
+  return goalResponse(`/history/source?${params}`, { signal })
+}
+
+export function searchSavedHistory(query, signal) {
+  return goalResponse(`/history/search?${new URLSearchParams({ q: query })}`, { signal })
+}
+
+export function forkConversation(conversationId, { receipt, before, expectedMessage }) {
+  return goalResponse(`/conversations/${encodeURIComponent(conversationId)}/fork`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ receipt, before_user_message: before, expected_message: expectedMessage }),
+  })
+}
+
+export async function submitTaskSteering(conversationId, { receipt, message, attachedFiles, goalId, runId }) {
   const response = await fetch(`${API_BASE}/conversations/${encodeURIComponent(conversationId)}/task/steering`, {
     method: 'POST',
     headers: _headers({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ receipt, message, attached_files: attachedFiles }),
+    body: JSON.stringify({ receipt, message, attached_files: attachedFiles, goal_id: goalId, expected_run_id: runId }),
   })
   const result = await response.json().catch(() => null)
   if (response.ok && result?.receipt === receipt) return 'accepted'
-  if (response.status === 409 && result?.detail?.code === 'no_active_goal') return 'no-goal'
+  if (response.status === 409) {
+    const code = result?.detail?.code
+    if (goalId && ['no_active_goal', 'goal_replaced', 'run_replaced'].includes(code)) return 'stale'
+    if (code === 'no_active_goal') return 'no-goal'
+    if (code === 'receipt_conflict') return 'rejected'
+  }
   if (response.status === 400 || response.status === 422) return 'rejected'
   throw new Error('Could not confirm Goal steering receipt.')
 }

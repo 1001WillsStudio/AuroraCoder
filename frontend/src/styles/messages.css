@@ -557,3 +557,10 @@
   margin-top: 1px;
   color: var(--warning, #d97706);
 }
+
+.conversation-fork-error {
+  color: var(--error);
+  font-size: 0.875rem;
+  margin: 12px auto;
+  max-width: var(--chat-max-width, 48rem);
+}

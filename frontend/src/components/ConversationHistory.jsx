@@ -1,8 +1,9 @@
 import React, { useState, useEffect, useRef } from 'react'
 import { History, X, Search, Trash2 } from 'lucide-react'
-import { listConversations, getActiveStreams } from '../services/api'
+import { listConversations, getActiveStreams, searchSavedHistory } from '../services/api'
 import useLanguage from '../hooks/useLanguage'
 import { childCountForDelete } from '../utils/conversationDelete'
+import { historySourcePath } from '../utils/historySource'
 
 function relativeTime(isoString, t) {
   if (!isoString) return ''
@@ -142,12 +143,36 @@ function CurrentSession({ currentConversationId, conversations, activeIds, onSel
 // ─── Full history drawer (opens as a second panel) ──────────────────────
 function HistoryDrawer({ conversations, activeIds, currentConversationId, onSelect, onClose, onDeleteRequest, triggerRef, confirmOpen, t }) {
   const [searchQuery, setSearchQuery] = useState('')
+  const [searchResult, setSearchResult] = useState(null)
   const searchRef = useRef(null)
   const panelRef = useRef(null)
+  const phrase = searchQuery.trim()
+  const result = searchResult?.phrase === phrase ? searchResult : null
 
   useEffect(() => {
     searchRef.current?.focus()
   }, [])
+
+  useEffect(() => {
+    if (!phrase) return
+    const controller = new AbortController()
+    const timer = setTimeout(async () => {
+      try {
+        const { matches } = await searchSavedHistory(phrase, controller.signal)
+        const sources = (Array.isArray(matches) ? matches : []).flatMap(match => {
+          const href = historySourcePath(match)
+          return href ? [{ ...match, href }] : []
+        })
+        if (!controller.signal.aborted) setSearchResult({ phrase, sources })
+      } catch {
+        if (!controller.signal.aborted) setSearchResult({ phrase, sources: [], failed: true })
+      }
+    }, 220)
+    return () => {
+      clearTimeout(timer)
+      controller.abort()
+    }
+  }, [phrase])
 
   useEffect(() => {
     function handleClick(e) {
@@ -174,8 +199,8 @@ function HistoryDrawer({ conversations, activeIds, currentConversationId, onSele
 
   const grouped = groupConversations(conversations)
 
-  const filtered = searchQuery.trim()
-    ? grouped.filter(c => (c.title || '').toLowerCase().includes(searchQuery.toLowerCase()))
+  const filtered = phrase
+    ? grouped.filter(c => (c.title || '').toLowerCase().includes(phrase.toLowerCase()))
     : grouped
 
   return (
@@ -189,19 +214,34 @@ function HistoryDrawer({ conversations, activeIds, currentConversationId, onSele
 
       <div className="history-drawer-search">
         <Search size={14} />
-        <input
+        <textarea
           ref={searchRef}
-          type="text"
+          rows={2}
           placeholder={t('history.search')}
+          aria-label={t('history.searchChats')}
+          maxLength={250}
           value={searchQuery}
-          onChange={e => setSearchQuery(e.target.value)}
+          onChange={e => {
+            if (e.target.value.trim() !== phrase) setSearchResult(null)
+            setSearchQuery(e.target.value)
+          }}
         />
       </div>
 
       <div className="history-drawer-list">
-        {filtered.length === 0 ? (
+        {phrase && !result && <div role="status" className="history-drawer-empty">{t('history.searchingMessages')}</div>}
+        {result?.failed && <div role="status" className="history-drawer-empty">{t('history.messageSearchUnavailable')}</div>}
+        {result?.sources.map(source => (
+          <a key={source.href} href={source.href} className="history-drawer-item history-message-result">
+            <span className="history-drawer-item-body">
+              <span className="history-drawer-item-title">{source.title || t('history.untitled')}</span>
+              <span className="history-drawer-item-preview">{source.snippet}</span>
+            </span>
+          </a>
+        ))}
+        {filtered.length === 0 ? (!phrase || (result && !result.failed && !result.sources.length)) && (
           <div className="history-drawer-empty">
-            {searchQuery ? t('history.noMatches') : t('history.noConversations')}
+            {phrase ? t('history.noMatches') : t('history.noConversations')}
           </div>
         ) : (
           filtered.map(conv => {

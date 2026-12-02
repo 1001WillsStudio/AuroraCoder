@@ -14,9 +14,9 @@ import logging
 import os
 from typing import Dict
 
-import httpx
-from openai import OpenAI
+from openai import OpenAI, Timeout
 
+from . import opencode_go
 from .config import MODEL_PROVIDERS, DEFAULT_PROVIDER, PROVIDER_DEFAULT_MODELS, DATA_DIR
 
 logger = logging.getLogger(__name__)
@@ -75,11 +75,11 @@ def _resolve_base_url(provider_id: str, default_val: str) -> str:
     # 1) Check custom_providers first
     cp = _get_custom_provider(provider_id)
     if cp and cp.get("base_url", "").strip():
-        return cp["base_url"].strip()
+        return opencode_go.chat_base_url(cp["base_url"].strip())
     # 2) Check provider_overrides
     settings = _load_settings()
     override = settings.get("provider_overrides", {}).get(provider_id, {}).get("base_url", "")
-    return override or default_val
+    return opencode_go.chat_base_url(override or default_val)
 
 
 def _resolve_model(provider_id: str, default_val: str) -> str:
@@ -219,7 +219,7 @@ class ProviderManager:
                 self._clients[provider_id] = OpenAI(
                     base_url=base_url,
                     api_key=api_key,
-                    timeout=httpx.Timeout(300.0, connect=30.0),
+                    timeout=Timeout(300.0, connect=30.0),
                 )
                 logger.info(
                     "[ProviderManager] Loaded client: %s (%s)",
@@ -354,6 +354,15 @@ class ProviderManager:
         resolved["model"] = _resolve_model(provider_id, default.get("model", ""))
         return resolved
 
+    def _saved_model_settings(self, provider_id: str, model: str) -> dict:
+        try:
+            for entry in _load_settings().get("provider_models", {}).get(provider_id, []):
+                if isinstance(entry, dict) and entry.get("id") == model:
+                    return entry
+        except (AttributeError, TypeError):
+            pass
+        return {}
+
     def get_model_limits(self, provider_id: str, model: str) -> tuple:
         """Return ``(context_length, max_completion_tokens)`` for *model* as
         captured from the provider's ``/models`` endpoint when the user enabled
@@ -363,15 +372,12 @@ class ProviderManager:
         caller falls back to a configured default instead of a guess.  Never
         raises.
         """
-        try:
-            pm = _load_settings().get("provider_models", {}).get(provider_id, [])
-            for m in pm:
-                mid = m["id"] if isinstance(m, dict) else m
-                if mid == model and isinstance(m, dict):
-                    return (m.get("context_length"), m.get("max_completion_tokens"))
-        except Exception:
-            pass
-        return (None, None)
+        settings = self._saved_model_settings(provider_id, model)
+        return settings.get("context_length"), settings.get("max_completion_tokens")
+
+    def get_model_reasoning_effort(self, provider_id: str, model: str) -> str | None:
+        effort = self._saved_model_settings(provider_id, model).get("reasoning_effort")
+        return effort if isinstance(effort, str) and effort in opencode_go.REASONING_EFFORTS else None
 
 
 # Global singleton

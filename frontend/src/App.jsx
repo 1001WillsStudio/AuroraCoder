@@ -5,12 +5,15 @@ import { RotateCcw, X, ArrowDown, Menu } from 'lucide-react'
 import ChatMessage from './components/ChatMessage'
 import ChatInput from './components/ChatInput'
 import TaskChecklist from './components/TaskChecklist'
+import GoalDirectory from './components/GoalDirectory'
+import HistorySource from './components/HistorySource'
+import { historyReferenceFromUrl } from './utils/historySource'
 import useGoalSteering from './hooks/useGoalSteering'
 import LoginScreen from './components/LoginScreen'
 import Sidebar from './components/Sidebar'
 import WelcomeScreen from './components/WelcomeScreen'
 import SettingsPanel from './components/SettingsPanel'
-import { streamChat, getProviders, cancelConversation, getConversation, deleteConversation, getActiveStreams, resumeStream, getTaskInstruction, setTaskInstruction, getInstanceInfo, searchWorkspaceFiles } from './services/api'
+import { streamChat, getProviders, cancelConversation, getConversation, deleteConversation, getActiveStreams, resumeStream, getTaskInstruction, setTaskInstruction, getInstanceInfo, searchWorkspaceFiles, forkConversation } from './services/api'
 import { hasCompleteToolBatch, TASK_MARKER_START, TASK_MARKER_END } from './utils/streamUtils'
 import { createSendLock, shouldAcceptStop } from './utils/composerGuard'
 import { addAttachedFile, removeAttachedFile } from './utils/attachedFiles'
@@ -68,6 +71,7 @@ function saveComposerDraft(map, id, text, files) {
 }
 
 function App() {
+  const [directoryGoalId, setDirectoryGoalId] = useState(null)
   const { t } = useLanguage()
 
   // ── Auth state ───────────────────────────────────────────────────────
@@ -157,6 +161,7 @@ function App() {
   const [showSettings, setShowSettings] = useState(false)
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [forkWarning, setForkWarning] = useState(null)
+  const [forkError, setForkError] = useState(null)
   const messagesEndRef = useRef(null)
   const inputRef = useRef(null)
     const inputValueRef = useRef(inputValue)
@@ -174,6 +179,7 @@ function App() {
   const defaultProviderIdRef = useRef(null)
   const continuationNavigatedRef = useRef(new Set())
   const forkClickRef = useRef({ time: 0, idx: -1 })
+  const forkAttemptRef = useRef(null)
 
   // ── Effects ─────────────────────────────────────────────────────────────
 
@@ -336,6 +342,7 @@ function App() {
     setConversationId(id)
   }, [])
 
+  const goalRunRef = useRef(null)
   const chatCallbacks = useCallback((isCurrentView, options = {}) => createStreamCallbacks({
     isCurrentView,
     setMessages, setRawMessages, setConversationId: confirmConversationId, setCanContinue,
@@ -347,6 +354,7 @@ function App() {
     withRetry: true,
     onMessagesRefresh: handleRefreshFiles,
     onFirstSse: () => setSseReceived(true),
+    onGoalRun: (run) => { if (run?.goal_id && run?.run_id) goalRunRef.current = run },
     onStreamEnd: restoreQueuedInput,
     onQueuedInputSent: () => setQueuedInput(null),
     ensureAssistantTail: true,
@@ -446,6 +454,7 @@ function App() {
     // different/unconfigured provider than a normal send.
     const requestedId = cid || newConversationId()
     const turnId = newConversationId()
+    goalRunRef.current = null
     const opts = {
       ...restOptions,
       ...resolveProviderOptions(providers, selectedProvider),
@@ -472,7 +481,7 @@ function App() {
             if (!id) return
             confirmConversationId(id)
             const pending = queuedInputRef.current
-            if (pending && goalSteering.send(id, pending.message, pending.attachedFiles)) {
+            if (pending && goalSteering.send(id, pending.message, pending.attachedFiles, goalRunRef.current)) {
               setQueuedFollowUp(null)
             }
           },
@@ -495,7 +504,7 @@ function App() {
     const cid = conversationIdRef.current || conversationId
     const files = [...attachedFiles]
     if (cid) {
-      if (!goalSteering.send(cid, message, files)) return
+      if (!goalSteering.send(cid, message, files, goalRunRef.current)) return
     } else {
       setQueuedFollowUp({ message, attachedFiles: files })
     }
@@ -544,7 +553,10 @@ function App() {
     return rawMessages.length
   }, [rawMessages, messages])
 
-  const handleForkConversation = useCallback((frontendMsgIdx, skipWarning = false) => {
+  const handleForkConversation = useCallback(async (frontendMsgIdx, skipWarning = false) => {
+    const expectedMessage = messages[frontendMsgIdx]?.content
+    if (!conversationId || typeof expectedMessage !== 'string' || forkAttemptRef.current?.pending) return
+    setForkError(null)
     const rawIdx = findForkPoint(frontendMsgIdx)
     const CODE_MUTATING = ['run_terminal_command', 'write_file', 'edit_file', 'delete_file']
     const toolsAfterFork = []
@@ -558,26 +570,26 @@ function App() {
       setForkWarning({ frontendMsgIdx, rawIdx, toolsAfterFork })
       return
     }
-    beginConversationView()
-    if (abortControllerRef.current) { abortControllerRef.current.abort(); abortControllerRef.current = null }
-    stashConversationDraft(conversationId)
-    const nextId = newConversationId()
-    syncConversationUrl(nextId, { mode: 'push' })
-    conversationIdRef.current = nextId
-    setConversationId(nextId)
-    setLastRequest(null)
-    setRawMessages(rawMessages.slice(0, rawIdx))
-    setMessages(messages.slice(0, frontendMsgIdx))
-    setIsStreaming(false)
-    setCanContinue(false)
+    const before = messages.slice(0, frontendMsgIdx).filter(message => message.role === 'user').length
+    const viewEpoch = viewEpochRef.current
+    const previous = forkAttemptRef.current
+    const receipt = previous?.viewEpoch === viewEpoch && previous.before === before && previous.expectedMessage === expectedMessage
+      ? previous.receipt
+      : newConversationId()
+    const attempt = { viewEpoch, receipt, before, expectedMessage, pending: true }
+    forkAttemptRef.current = attempt
     setForkWarning(null)
-    setEditedFiles([])
-    setClosedFiles(new Set())
-    setViewMode('main')
-    setInputValue('')
-    setAttachedFiles([])
-    setHistoryRefreshTrigger(prev => prev + 1)
-  }, [rawMessages, messages, conversationId, findForkPoint, beginConversationView, stashConversationDraft])
+    try {
+      const fork = await forkConversation(conversationId, attempt)
+      if (fork.id !== receipt || fork.forked_from_id !== conversationId) throw new Error('Unexpected fork receipt.')
+      forkAttemptRef.current = null
+      setHistoryRefreshTrigger(prev => prev + 1)
+      if (viewEpoch === viewEpochRef.current) await handleLoadConversationRef.current?.(fork.id)
+    } catch (error) {
+      attempt.pending = false
+      if (viewEpoch === viewEpochRef.current) setForkError(error.status === 409 ? 'app.forkChanged' : 'app.forkFailed')
+    }
+  }, [rawMessages, messages, conversationId, findForkPoint])
 
   const handleForkDismiss = useCallback(() => setForkWarning(null), [])
 
@@ -604,6 +616,7 @@ function App() {
     setParentConversationId(null)
     setSubagentChildIds({})
     setForkWarning(null)
+    setForkError(null)
     setHistoryRefreshTrigger(prev => prev + 1)
     const draft = readDraft(draftInputsRef.current.get('__new__'))
     setInputValue(draft.text)
@@ -659,6 +672,7 @@ function App() {
 
   const handleLoadConversation = useCallback(async (targetConversationId, options = {}) => {
     const viewEpoch = beginConversationView()
+    setForkError(null)
     const isCurrentView = () => viewEpoch === viewEpochRef.current
     const sourceId = conversationIdRef.current || conversationId
     const carried = options?.carryPendingSteering ? queuedInputRef.current : null
@@ -711,7 +725,8 @@ function App() {
         draftInputsRef.current.delete(sourceId || '__new__')
         setQueuedFollowUp(carried)
       }
-      if (conv.status === STATUS.RUNNING || (carried && !isSubagent && conv.status === 'continued')) {
+      if (conv.status === STATUS.RUNNING || conv.status === 'continuation_pending' ||
+        (carried && !isSubagent && conv.status === 'continued')) {
         setIsStreaming(true)
         setSseReceived(false)
         abortControllerRef.current = new AbortController()
@@ -860,7 +875,8 @@ function App() {
       return undefined
     }
     let cancelled = false
-    Promise.resolve(handleLoadConversation(id, { skipNavigate: true, followContinuation: true }))
+    const exactSource = historyReferenceFromUrl(window.location.search, id)
+    Promise.resolve(handleLoadConversation(id, { skipNavigate: true, followContinuation: !exactSource }))
       .finally(() => {
         if (!cancelled) setUrlRestorePending(false)
       })
@@ -964,8 +980,9 @@ function App() {
         onOpenSettings={() => { setShowSettings(true); setSidebarOpen(false) }}
       />
 
-      <main className="main-content">
+      <main className="main-content" data-empty-chat={messages.length === 0 && !urlRestorePending}>
         <div className="chat-container" ref={chatContainerRef}>
+          {forkError && <p className="conversation-fork-error" role="alert">{t(forkError)}</p>}
           {messages.length === 0 && !urlRestorePending ? (
             <WelcomeScreen onExampleClick={(text) => setInputValue(text)} />
           ) : (
@@ -981,7 +998,7 @@ function App() {
                   onStopTool={handleStopTool}
                   onLoadConversation={handleLoadConversation}
                   subagentChildIds={subagentChildIds}
-                  onForkConversation={handleForkConversation}
+                  onForkConversation={viewMode === 'subagent' ? null : handleForkConversation}
                   onForkDismiss={handleForkDismiss}
                   forkWarning={forkWarning}
                   forkClickRef={forkClickRef}
@@ -1043,14 +1060,18 @@ function App() {
           </div>
         )}
 
-        {viewMode !== 'subagent' && (
+        {viewMode !== 'subagent' && <>
+          <GoalDirectory conversationId={conversationId} onOpenConversation={handleLoadConversation}
+            onVisibleGoalChange={setDirectoryGoalId} />
+          <HistorySource conversationId={conversationId} />
           <TaskChecklist
             key={conversationId || 'new'}
             conversationId={conversationId}
+            hiddenGoalId={directoryGoalId}
             isStreaming={isStreaming}
             onOpenConversation={handleLoadConversation}
           />
-        )}
+        </>}
 
         {viewMode !== 'subagent' && (
           <ChatInput
@@ -1061,6 +1082,7 @@ function App() {
             queuedInput={queuedInput}
             goalSteeringPending={goalSteering.pending}
             goalSteeringReceived={goalSteering.received}
+            goalSteeringStale={goalSteering.stale}
             onRetrySteering={goalSteering.retry}
             messagesCount={messages.length}
             onSend={handleSend}

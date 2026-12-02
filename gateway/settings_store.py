@@ -20,6 +20,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Any, Dict, List, Optional
 
+from src import opencode_go
 from src.git_credentials import configure_github_credentials, resolve_github_token
 
 logger = logging.getLogger(__name__)
@@ -99,14 +100,7 @@ def get_all_settings() -> Dict[str, Any]:
     # Re-read after migrations so callers see the renamed keys
     with _lock:
         raw = _load_raw()
-    data = _deep_copy(raw)
-    # Replace api_key strings with booleans: True = configured, absent = not
-    for k in list(data.get("api_keys", {})):
-        data["api_keys"][k] = bool(data["api_keys"][k])
-    for cp in data.get("custom_providers", []):
-        if isinstance(cp, dict):
-            cp["api_key"] = bool(cp.get("api_key"))
-    return data
+    return _public_settings(raw)
 
 
 def get_setting(key: str, default: Any = None) -> Any:
@@ -170,15 +164,41 @@ def update_settings(partial: Dict[str, Any]) -> Dict[str, Any]:
         _prune_empty(current)
         _save_raw(current)
 
-        # Return the SAME masked format as GET /api/settings.
-        # Never leak real API keys in responses.
-        data = _deep_copy(current)
-        for k in list(data.get("api_keys", {})):
-            data["api_keys"][k] = bool(data["api_keys"][k])
-        for cp in data.get("custom_providers", []):
-            if isinstance(cp, dict):
-                cp["api_key"] = bool(cp.get("api_key"))
+        return _public_settings(current)
+
+
+def _public_settings(raw: Dict[str, Any]) -> Dict[str, Any]:
+    data = _deep_copy(raw)
+    for key, value in data.get("api_keys", {}).items():
+        data["api_keys"][key] = bool(value)
+    for custom in data.get("custom_providers", []):
+        if isinstance(custom, dict):
+            custom["api_key"] = bool(custom.get("api_key"))
+
+    override = data.get("provider_overrides", {}).get("opencode", {})
+    base_url = override.get("base_url") or opencode_go.BASE_URL
+    if not opencode_go.is_go_url(base_url):
         return data
+
+    # Show the current model IDs for saved selections, even before the next save.
+    provider_models = data.get("provider_models", {})
+    if "opencode" in provider_models:
+        saved = {
+            entry["id"] if isinstance(entry, dict) else entry: entry
+            for entry in provider_models["opencode"]
+        }
+        current = {}
+        for model in saved:
+            model = opencode_go.chat_model(base_url, model)
+            current[model] = saved.get(model, {"id": model})
+        provider_models["opencode"] = list(current.values())
+
+    other = data.get("other", {})
+    for section, key in (("agent", "default_model"), ("web_secondary", "model")):
+        selection = other.get(section, {}).get(key)
+        if isinstance(selection, dict) and selection.get("provider") == "opencode":
+            selection["model"] = opencode_go.chat_model(base_url, selection.get("model", ""))
+    return data
 
 
 # Provider-family mapping for backward compatibility.

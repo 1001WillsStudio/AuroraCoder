@@ -161,7 +161,7 @@ def test_app_writes_url_on_send_load_clear_and_fork():
     load = src[src.index("const handleLoadConversation") : src.index("// ── Render")]
     assert "syncConversationUrl" in load
     fork = src[src.index("const handleForkConversation") : src.index("const handleForkDismiss")]
-    assert "syncConversationUrl" in fork
+    assert fork.index("await forkConversation(") < fork.index("handleLoadConversationRef.current?.(fork.id)")
 
 
 @pytest.mark.unit

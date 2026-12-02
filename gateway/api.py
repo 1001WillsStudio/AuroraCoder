@@ -27,7 +27,7 @@ from fastapi.staticfiles import StaticFiles
 
 from pydantic import BaseModel
 
-from gateway.conversation_store import InvalidConversationId, store
+from gateway.conversation_store import ConversationWorkspaceMismatch, InvalidConversationId, store
 from gateway.provider_registry import sync_tool_env_vars
 from gateway.settings_store import configure_github_auth
 from src.backend_access import backend_auth_headers
@@ -58,6 +58,11 @@ async def _invalid_conversation_id(_request: Request, exc: InvalidConversationId
     return JSONResponse(status_code=400, content={"detail": str(exc)})
 
 
+@app.exception_handler(ConversationWorkspaceMismatch)
+async def _conversation_workspace_mismatch(_request: Request, exc: ConversationWorkspaceMismatch):
+    return JSONResponse(status_code=409, content={"detail": {"code": "conversation_workspace_conflict", "message": str(exc)}})
+
+
 @app.on_event("startup")
 async def _startup_sync():
     """On boot: sync env vars for src tools, configure GitHub auth from
@@ -84,7 +89,19 @@ async def _startup_sync():
         logger.warning("Backend not reachable at startup — will sync on first request")
 
     from memory.ops.gap_scheduler import run_periodic_gap_sweep
+    from gateway.streaming import recover_saved_continuations
     asyncio.create_task(run_periodic_gap_sweep())
+    app.state.continuation_recovery = asyncio.create_task(recover_saved_continuations())
+
+
+async def _stop_continuation_recovery():
+    recovery = getattr(app.state, "continuation_recovery", None)
+    if recovery is not None:
+        recovery.cancel()
+        await asyncio.gather(recovery, return_exceptions=True)
+
+
+app.router.add_event_handler("shutdown", _stop_continuation_recovery)
 
 
 app.add_middleware(

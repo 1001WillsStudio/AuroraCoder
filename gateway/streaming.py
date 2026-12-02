@@ -26,7 +26,8 @@ from src.backend_access import backend_auth_headers
 from src.config import WORKSPACE_DIR, MAX_FILE_READ_SIZE, CONTINUATION_TOOL_RESULT
 from src.workspace_paths import WorkspacePathError, resolve_under_workspace
 from src.message_provenance import HANDOFF_PREFIX, TASK_RESUME_SOURCE, TURN_INPUT_RECEIPT
-from gateway.conversation_store import store, sanitize_frontend_messages, ensure_error_frontend_message
+from gateway.conversation_store import GoalContinuation, store, sanitize_frontend_messages, ensure_error_frontend_message
+from gateway.goal_results import save_result_references
 from gateway.provider_registry import get_max_iterations
 from gateway.task_checklist import TaskChecklist, TaskConflict
 from gateway.task_terminal_jobs import pending_terminal_jobs
@@ -73,6 +74,7 @@ class ActiveStream:
     new_conversation_id: Optional[str] = None   # set when continuation detected
     turn_id: Optional[str] = None
     task_token: Optional[str] = None
+    goal_id: Optional[str] = None
     task_request: Optional[str] = None
     task_request_is_retry: bool = False
     task_options: TaskResume = field(default_factory=TaskResume)
@@ -80,6 +82,7 @@ class ActiveStream:
     accept_turn_inputs: bool = True
     input_message_count: int = 0
     backend_stop_token: Optional[str] = None
+    run_id: str = field(default_factory=lambda: str(uuid.uuid4()))
 
     @property
     def task_active(self) -> bool:
@@ -88,6 +91,7 @@ class ActiveStream:
 
 active_streams: Dict[str, ActiveStream] = {}
 _streams_lock = asyncio.Lock()
+_continuation_wakeup: asyncio.Event | None = None
 _admission_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 _CANCEL_TIMEOUT_SECONDS = 2.0
 _CANCEL_DRAIN_SECONDS = 0.35
@@ -468,14 +472,41 @@ def task_workspace() -> str:
     return str(Path(WORKSPACE).resolve())
 
 
-def start_task_segment(task: TaskChecklist, *, fresh: bool, handoff: str = "", stalled: int = 0) -> str:
+def _notify_continuation_saved() -> None:
+    if _continuation_wakeup is not None:
+        _continuation_wakeup.set()
+
+
+def start_task_segment(task: TaskChecklist, *, fresh: bool, handoff: str = "", stalled: int = 0,
+                       resume_options: TaskResume | None = None) -> str:
     """Register the new stream before yielding, so pause and resume cannot race a handoff."""
     if task.workspace != task_workspace():
         raise TaskConflict("Reopen the task in its original workspace before resuming.")
-    provider = task.options.provider_id or task.options.provider
+    selected = resume_options or task.options
+    provider = selected.selected_provider
+    source = active_streams.get(task.conversation_id)
+    manual_resume = task.status == "paused"
+    if fresh and (manual_resume or (source and source.task_active)):
+        plan = GoalContinuation(task.id, task.revision, handoff, stalled, manual_resume=manual_resume)
+        if manual_resume:
+            turn = (store.get_metadata(task.conversation_id) or {}).get("accepted_turn_id")
+            receipt = str(uuid.uuid4())
+        else:
+            turn = source.turn_id
+            receipt = hashlib.sha256(f"goal:{task.id}:{task.revision}:{source.run_id}".encode()).hexdigest()
+        options = {**selected.model_dump(exclude_none=True), "max_iterations": get_max_iterations()}
+        cid = store.publish_continuation(task.conversation_id, source_turn_id=turn, receipt=receipt,
+                                         workspace=task.workspace, prompt=f"Continue task: {task.objective}",
+                                         provider=provider, options=options, goal=plan)
+        _notify_continuation_saved()
+        try:
+            _register_saved_continuation(cid)
+        except (OSError, ValueError):
+            logger.exception("Could not claim the saved Goal continuation %s", cid)
+        return cid
     cid = str(uuid.uuid4()) if fresh else task.conversation_id
     if fresh:
-        store.create_conversation(conversation_id=cid, provider_id=provider)
+        store.create_conversation(conversation_id=cid, provider_id=provider, workspace=task.workspace)
     message = f"Continue task: {task.objective}" if fresh else task.objective
     prior = _fix_orphan_tool_calls(store.get_messages(cid))
     synthetic = {"role": "user", "content": message, "source": TASK_RESUME_SOURCE}
@@ -495,7 +526,7 @@ def start_task_segment(task: TaskChecklist, *, fresh: bool, handoff: str = "", s
     store.update_status(cid, "running", accepted_turn_id=None)
     stream = ActiveStream(
         conversation_id=cid, provider=provider, task_token=secrets.token_urlsafe(32),
-        initial_task_progress=task.progress,
+        goal_id=task.id, initial_task_progress=task.progress,
     )
     try:
         tree = generate_workspace_tree_text(WORKSPACE) if not prior else ""
@@ -560,7 +591,7 @@ def _finish_task_segment(stream: ActiveStream, raw_messages: list, prior_tool_id
     if not task or task.status != "active" or task.conversation_id != cid:
         return
     steering = bool(task.pending_steering)
-    if stream.status not in {"completed", "max_iterations_reached", "context_limit_reached"}:
+    if stream.status not in {"completed", "max_iterations_reached", "context_limit_reached", "completion_budget_reached"}:
         pause_task(cid, "error")
     elif task.verified and not steering:
         store.tasks.save(task, status="completed", reason="")
@@ -587,6 +618,9 @@ def _finish_task_segment(stream: ActiveStream, raw_messages: list, prior_tool_id
             return
         prompt = _scan_for_continuation(raw_messages, prior_tool_ids)
         handoff = prompt[-6000:] if isinstance(prompt, str) else task.handoff
+        if stream.status == "completion_budget_reached":
+            handoff = (f"{handoff}\nThe last model response reached its output limit before taking an action. "
+                       "Take one concrete step on the first unchecked item.")[-6000:].strip()
         store.save_messages(cid, raw_messages)
         if steering and task.progress.blocker:
             task = store.tasks.save(task, progress=task.progress.model_copy(update={"blocker": ""}))
@@ -596,59 +630,103 @@ def _finish_task_segment(stream: ActiveStream, raw_messages: list, prior_tool_id
         _memory_ops_executor.submit(_run_session_end_memory_ops, cid, "user_chat", "continued")
 
 
-def _record_task_terminal_jobs(stream: ActiveStream, messages: list[dict], prior_tool_ids: set[str]) -> None:
+def _record_task_terminal_state(stream: ActiveStream, messages: list[dict], prior_tool_ids: set[str]) -> None:
     task = store.tasks.get(stream.conversation_id)
-    if not task or task.status != "active" or task.conversation_id != stream.conversation_id:
+    if not task or task.status == "completed" or task.conversation_id != stream.conversation_id:
         return
     jobs = pending_terminal_jobs(task.terminal_jobs, messages, prior_tool_ids)
-    if jobs != task.terminal_jobs:
-        store.tasks.save(task, terminal_jobs=jobs)
+    references = save_result_references(task, messages, prior_tool_ids)
+    if jobs != task.terminal_jobs or references != task.result_references:
+        store.tasks.save(task, terminal_jobs=jobs, result_references=references)
 
 
 async def _start_continuation(source: ActiveStream, prompt: str, messages: list[dict], options: dict) -> None:
     """Persist an ordinary chat handoff before dispatching its successor."""
     cid = source.conversation_id
-    provider = source.provider
     user_msg = _continuation_message(messages, prompt)
-    inputs = store.pending_turn_inputs(cid)
-    new_cid = store.create_conversation(provider_id=provider)
-    store.save_messages(new_cid, [{"role": "user", "content": user_msg}, *inputs])
-    store.save_frontend_messages(new_cid, [{"role": "user", "content": user_msg}])
-    for pending in inputs:
-        store.seed_frontend_user_message(new_cid, pending["content"])
+    execution = {key: options[key] for key in ("provider_id", "model", "max_iterations") if key in options}
+    receipt = hashlib.sha256(json.dumps([source.turn_id, user_msg, source.provider, execution], sort_keys=True).encode()).hexdigest()
     store.save_messages(cid, messages)
-    store.mark_continued(cid, new_cid, inputs=inputs)
+    new_cid = store.publish_continuation(cid, source_turn_id=source.turn_id, receipt=receipt, workspace=task_workspace(),
+                                         prompt=user_msg, provider=source.provider, options=execution)
+    _notify_continuation_saved()
     source.new_conversation_id = new_cid
 
     # The finalizer skips continued chats, so distill the saved source here.
     _memory_ops_executor.submit(_run_session_end_memory_ops, cid, "user_chat", "continued")
 
-    body = {
-        **{key: options[key] for key in ("provider_id", "model", "max_iterations") if key in options},
-        "conversation_id": new_cid,
-        "message": user_msg,
-        "provider": provider,
-    }
+    try:
+        await launch_saved_continuation(new_cid)
+    except (OSError, ValueError):
+        logger.exception("Could not claim the saved continuation %s", new_cid)
+
+
+def _register_saved_continuation(conversation_id: str) -> bool:
+    if conversation_id in active_streams:
+        return False
+    claim = store.claim_continuation(conversation_id, task_workspace())
+    if claim is None:
+        return False
+    options, seed = claim
+    task = store.tasks.get(conversation_id) if options.get("task_state") else None
     successor = ActiveStream(
-        conversation_id=new_cid,
-        provider=provider,
-        task_token=secrets.token_urlsafe(32),
+        conversation_id=conversation_id, provider=options.get("provider"), task_token=secrets.token_urlsafe(32),
+        goal_id=task.id if task else None, initial_task_progress=task.progress if task else None,
     )
-    body.update(task_token=successor.task_token, accept_turn_inputs=True)
-    if inputs:
-        successor.task_request = inputs[-1]["content"]
-        body.update(
-            messages=[{"role": "user", "content": user_msg}, *inputs[:-1]],
-            message=inputs[-1]["content"], message_receipt=inputs[-1][TURN_INPUT_RECEIPT],
-        )
+    body = {**options, "conversation_id": conversation_id, "message": seed[-1]["content"],
+            "task_token": successor.task_token, "accept_turn_inputs": True}
+    if task:
+        try:
+            tree = generate_workspace_tree_text(WORKSPACE)
+        except Exception:
+            logger.exception("Could not build workspace tree for task %s", task.id)
+            tree = ""
+        body.update(messages=[], workspace_tree=tree)
+    if len(seed) > 1:
+        successor.task_request = seed[-1]["content"]
+        body.update(messages=seed[:-1], message_receipt=seed[-1].get(TURN_INPUT_RECEIPT))
+    elif task:
+        body["message_source"] = TASK_RESUME_SOURCE
     else:
         body["task_state"] = {"status": "conversation_handoff"}
-
-    async with _streams_lock:
-        active_streams[new_cid] = successor
-
+    active_streams[conversation_id] = successor
     successor.task = asyncio.create_task(_proxy_backend_stream(successor, body))
-    logger.info("[proxy] Started continuation %s from %s", new_cid[:8], cid[:8])
+    return True
+
+
+async def launch_saved_continuation(conversation_id: str) -> bool:
+    async with _streams_lock:
+        return _register_saved_continuation(conversation_id)
+
+
+async def recover_saved_continuations() -> None:
+    """Recover saved successors at startup and wake when a new one is published."""
+    global _continuation_wakeup
+    wakeup = asyncio.Event()
+    _continuation_wakeup = wakeup
+    try:
+        while True:
+            wakeup.clear()
+            pending = store.pending_continuations(task_workspace())
+            if not pending:
+                await wakeup.wait()
+                continue
+            try:
+                async with httpx.AsyncClient(timeout=3, trust_env=False) as client:
+                    response = await client.get(f"{BACKEND_URL}/api/health", headers=backend_auth_headers())
+                health = response.json() if response.is_success else None
+                if isinstance(health, dict) and health.get("shell_alive"):
+                    for cid in pending:
+                        try:
+                            await launch_saved_continuation(cid)
+                        except (OSError, ValueError):
+                            logger.exception("Could not recover saved continuation %s", cid)
+            except (httpx.HTTPError, ValueError):
+                pass
+            await asyncio.sleep(1)
+    finally:
+        if _continuation_wakeup is wakeup:
+            _continuation_wakeup = None
 
 # ============================================================================
 # Backend Proxy — background task
@@ -730,12 +808,12 @@ async def _proxy_backend_stream(stream: ActiveStream, request_body: dict):
                             stream.status = edata.get("status", stream.status)
                             stream.provider = edata.get("provider", stream.provider)
                             if stream.task_active and etype in {"messages", "done"}:
-                                _record_task_terminal_jobs(stream, raw_msgs, prior_tool_ids)
+                                _record_task_terminal_state(stream, raw_msgs, prior_tool_ids)
                             if stream.task_active and etype == "done" and not stopping:
                                 _finish_task_segment(stream, raw_msgs, prior_tool_ids)
                                 edata["status"] = stream.status
 
-                            if (etype == "messages" and edata.get("status") == "completed"
+                            if (etype == "messages" and edata.get("status") == "completed" and not stopping
                                     and stream.conv_type == "user_chat" and not stream.task_active
                                     and not stream.new_conversation_id and request_body.get("tools") not in {
                                         "read_only", "gap_investigation", "memory_maintenance",
@@ -841,7 +919,10 @@ async def _proxy_backend_stream(stream: ActiveStream, request_body: dict):
         if not superseded:
             task = store.tasks.get(cid) if stream.task_active else None
             if task and task.conversation_id == cid and task.status == "active":
-                pause_task(cid, "paused" if stream.cancel_event.is_set() else "error")
+                successor = stream.new_conversation_id
+                waiting = successor and store.pending_goal_continuation(task) == successor
+                if not waiting:
+                    pause_task(cid, "paused" if stream.cancel_event.is_set() else "error")
             _persist_finished_stream(stream, persist_status)
 
         # Signal end to all subscribers
@@ -898,6 +979,13 @@ def _persist_finished_stream(stream: ActiveStream, persist_status: str) -> None:
 # ============================================================================
 
 _SSE_KEEPALIVE = ": keepalive\n\n"
+
+
+def _goal_run_event(stream: ActiveStream) -> str | None:
+    if not stream.goal_id or stream.finished or stream.new_conversation_id or stream.cancel_event.is_set():
+        return None
+    return _format_sse("goal_run", {"conversation_id": stream.conversation_id, "goal_id": stream.goal_id,
+                                    "run_id": stream.run_id})
 _KEEPALIVE_INTERVAL = 8  # Send keepalive every 8 timeouts (≈16 seconds)
 
 
@@ -915,6 +1003,9 @@ async def _subscriber_sse(
     are sent periodically to prevent proxy/browser connection timeouts.
     """
     try:
+        goal_run = _goal_run_event(stream)
+        if goal_run:
+            yield goal_run
         # Replay: always send a proper "messages" event with the latest
         # frontend messages so the subscriber gets the current state,
         # regardless of what the actual last SSE event type was.
@@ -947,6 +1038,8 @@ async def _subscriber_sse(
                 if event is None:
                     break
                 etype, edata = event
+                if goal_run is None and (goal_run := _goal_run_event(stream)):
+                    yield goal_run
                 yield _format_sse(etype, edata)
                 idle_ticks = 0
             except asyncio.TimeoutError:

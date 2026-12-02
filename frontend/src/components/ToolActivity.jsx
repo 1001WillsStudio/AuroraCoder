@@ -6,6 +6,7 @@ import {
   BookmarkPlus, BookmarkX, Brain, HelpCircle, ClipboardCheck
 } from 'lucide-react'
 import useLanguage from '../hooks/useLanguage'
+import { historySourcePath, parseHistoryData, verifiedHistoryResults } from '../utils/historySource'
 import {
   stripPanelMarkup,
   toolActivityFinishClass,
@@ -83,7 +84,8 @@ function ToolActivityItem({ toolCall, result, onStop, onLoadConversation, childC
     args = {}
   }
 
-  const config = getToolConfig(toolCall.name, args, displayResult, t)
+  const sources = verifiedHistoryResults(toolCall.name, args, result?.content)
+  const config = getToolConfig(toolCall.name, args, displayResult, t, sources)
   
   const formatElapsed = (seconds) => {
     if (seconds < 60) return `${seconds}s`
@@ -160,6 +162,13 @@ function ToolActivityItem({ toolCall, result, onStop, onLoadConversation, childC
       
       {config.hasExpandedView && expanded && (
         <div className="tool-activity-content">
+          {!!sources.length && <ul className="tool-history-sources" aria-label={t('history.exactSource')}>
+            {sources.map(source => <li key={historySourcePath(source)}>
+              <a href={historySourcePath(source)} target="_blank" rel="noreferrer">
+                {t('history.openSource')}{source.title ? ` · ${source.title}` : ''}
+              </a>
+            </li>)}
+          </ul>}
           {config.expandedContent}
         </div>
       )}
@@ -170,7 +179,7 @@ function ToolActivityItem({ toolCall, result, onStop, onLoadConversation, childC
 /**
  * Get display configuration for each tool type.
  */
-function getToolConfig(toolName, args, result, t) {
+function getToolConfig(toolName, args, result, t, sources = []) {
   const resultContent = result?.content || ''
 
   /** Helper: standard "result preview" tool config shape. */
@@ -184,7 +193,44 @@ function getToolConfig(toolName, args, result, t) {
     }
   }
 
+  function historyTool(icon, label, detail, rows) {
+    const preview = resultTool(icon, label, detail)
+    if (Array.isArray(rows)) {
+      const visible = rows.filter(row => row && typeof row.conversation_id === 'string')
+      preview.expandedContent = visible.length ? <ul className="tool-history-excerpts">
+        {visible.map((row, index) => {
+          const text = typeof row.snippet === 'string' ? row.snippet : row.text
+          return <li key={`${row.conversation_id}/${index}`}>
+            <strong>{typeof row.title === 'string' && row.title ? row.title : row.conversation_id}</strong>
+            {typeof text === 'string' && text && <blockquote>{text}</blockquote>}
+          </li>
+        })}
+      </ul> : <p>{t('history.noMatches')}</p>
+    }
+    return preview
+  }
+
   switch (toolName) {
+    case 'search_conversations':
+      return historyTool(<Search size={16} />, t('history.searchChats'), args.query || '', parseHistoryData(resultContent)?.matches)
+
+    case 'list_conversations':
+      return historyTool(<FileText size={16} />, t('history.readChats'), '', parseHistoryData(resultContent)?.chats)
+
+    case 'read_conversation':
+    case 'read_conversation_batch':
+      return historyTool(<FileText size={16} />, t('history.readChats'), '', sources.length ? sources : undefined)
+
+    case 'list_task_results':
+      return resultTool(<Terminal size={16} />, t('goal.listTerminalResults'), '')
+
+    case 'read_original_tool_result': {
+      const parsed = parseHistoryData(resultContent, 'Saved Goal result for reference only.\n')
+      const configuration = resultTool(<Terminal size={16} />, t('goal.readTerminalResult'), '')
+      if (typeof parsed?.text === 'string') configuration.expandedContent = <ResultPreview content={parsed.text} />
+      return configuration
+    }
+
     case 'google_search':
       return resultTool(<Search size={16} />, t('tool.searching'), `"${args.search_term || 'the web'}"`)
 

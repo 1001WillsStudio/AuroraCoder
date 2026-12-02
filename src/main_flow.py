@@ -21,6 +21,7 @@ try:
 except ImportError:
     SDKTransportError = TransportError
 
+from . import opencode_go
 from .tool_definitions import get_tool_definitions
 from .core_tools.tool_store_client import get_toolstore_tools_prompt
 from .config import (
@@ -29,6 +30,7 @@ from .config import (
     MAX_STREAMING_RETRIES,
     SYSTEM_MESSAGE_TEMPLATE, DISPLAY_GUIDE, TERMINAL_ENV_NOTE,
     CONTEXT_WINDOW_TOKENS, CONTEXT_WARN_THRESHOLD,
+    GOAL_CHECKPOINT_THRESHOLD, GOAL_CHECKPOINT_NOTICE,
     CONTINUATION_TOOL_RESULT,
     _CONTINUATION_NOTICE_MARKER, CONTINUATION_NOTICE,
 )
@@ -41,7 +43,7 @@ from .code_tools.code_interpreter_panel import CodeInterpreterPanel
 from .code_tools.tool_store_panel import ToolStorePanel
 from .code_tools.memory_panel import MemoryPanel
 from .core_tools import memory_client
-from .task_checklist import AgentTaskTools
+from .task_checklist import AgentTaskTools, START_TASK
 from .provider_context_errors import is_context_limit_error
 
 # ── Register all Living Tool State panels ──────────────────────────
@@ -56,6 +58,10 @@ _main_logger = logging.getLogger(__name__)
 
 class IncompleteModelStream(RuntimeError):
     """The provider ended a stream before producing a usable response."""
+
+
+_GENERATION_LIMIT_STATUS = {"length": "completion_budget_reached", "model_context_window_exceeded": "context_limit_reached"}
+_MAX_GOAL_START_ATTEMPTS = 3
 
 
 def _validate_tool_calls(tool_calls: list[dict], finish_reason: str | None) -> None:
@@ -170,7 +176,14 @@ def generate_chat_responses_stream_native(
         defaults = PROVIDER_DEFAULT_MODELS.get(provider_id, [])
         model_name = defaults[0]["id"] if defaults else "deepseek-chat"
 
+    base_url = config.get("base_url", "")
+    model_name = opencode_go.chat_model(base_url, model_name)
+    extra_headers = opencode_go.chat_headers(base_url, conversation_id)
     extra_body = config.get("extra_body")
+    if opencode_go.supports_reasoning_effort(base_url, model_name):
+        effort = provider_manager.get_model_reasoning_effort(provider_id, model_name)
+        if effort is not None:
+            extra_body = {**(extra_body or {}), "reasoning_effort": effort}
 
     # Context window & max output — use the real per-model limits captured
     # from the provider's /models endpoint (stored in settings.provider_models
@@ -239,10 +252,14 @@ def generate_chat_responses_stream_native(
     # Read the user's training-data preference *once* — it cannot change mid-request.
     save_training = load_save_training_flag()
     retrying_empty_reply = False
+    goal_checkpoint_reminded = False
 
     while iteration_count < max_iterations:
         if stopped():
             return
+        starting_goal = task_tools is not None and tools_override is None and task_tools.needs_goal_start
+        if starting_goal and iteration_count >= _MAX_GOAL_START_ATTEMPTS:
+            break
         iteration_count += 1
         
         # Filter continuation tool out of the default tool set until context
@@ -253,10 +270,16 @@ def generate_chat_responses_stream_native(
         )
         
         api_messages = messages_for_provider(messages)
+        remind_goal_checkpoint = False
         if task_tools and tools_override is None:
-            tools_for_iteration = [*tools_for_iteration, *task_tools.schemas()]
+            task_schemas = task_tools.schemas()
+            tools_for_iteration = task_schemas if starting_goal else [*tools_for_iteration, *task_schemas]
             system = api_messages[0]
             task_context = task_tools.prompt()
+            remind_goal_checkpoint = (task_tools.active and not goal_checkpoint_reminded and context_window > 0
+                                       and GOAL_CHECKPOINT_THRESHOLD <= total_tokens / context_window < CONTEXT_WARN_THRESHOLD)
+            if remind_goal_checkpoint:
+                task_context = f"{task_context}\n\n{GOAL_CHECKPOINT_NOTICE}"
             api_messages = [{**system, "content": f"{system['content']}\n\n{task_context}"}, *api_messages[1:]]
 
         if retrying_empty_reply:
@@ -277,6 +300,8 @@ def generate_chat_responses_stream_native(
         # Add extra_body if provider requires it (e.g., NVIDIA thinking mode)
         if extra_body:
             api_kwargs["extra_body"] = extra_body
+        if extra_headers:
+            api_kwargs["extra_headers"] = extra_headers
         
         # ── Call the LLM ────────────────────────────────────────────────
         assistant_message = {"role": "assistant", "content": "", "reasoning_content": ""}
@@ -387,7 +412,8 @@ def generate_chat_responses_stream_native(
                 return
             if finish_reason is None and (current_content.strip() or current_reasoning.strip() or current_tool_calls):
                 raise IncompleteModelStream("The model stream ended without a finish reason")
-            if current_tool_calls:
+            goal_limit = _GENERATION_LIMIT_STATUS.get(finish_reason) if task_tools and task_tools.active else None
+            if current_tool_calls and not goal_limit:
                 _validate_tool_calls(current_tool_calls, finish_reason)
 
             # Log timing for this API call
@@ -422,6 +448,12 @@ def generate_chat_responses_stream_native(
                     _main_logger.debug("Could not close the model response stream")
 
         streaming_errors = 0
+        goal_checkpoint_reminded = goal_checkpoint_reminded or remind_goal_checkpoint
+        if goal_limit:
+            # A capped response can contain partial arguments or text. Only
+            # completed messages belong in the successor's saved history.
+            yield {"messages": messages, "status": goal_limit, "provider": provider_id}
+            return
 
         if current_usage:
             total_tokens = current_usage.get("total_tokens", 0)
@@ -431,6 +463,8 @@ def generate_chat_responses_stream_native(
         # A single empty completion is retryable. Never spend the agent's
         # remaining task budget sending the same ineffective request.
         if not current_tool_calls:
+            if starting_goal:
+                continue
             if not current_content.strip():
                 if retrying_empty_reply or iteration_count >= max_iterations:
                     raise RuntimeError("The model provider returned no answer or tool call.")
@@ -466,7 +500,8 @@ def generate_chat_responses_stream_native(
         # Delegate to the tool execution engine
         if stopped():
             return
-        tool_options = {} if restricted_tool_names is None else {"allowed_tools": restricted_tool_names}
+        allowed_tools = {START_TASK} if starting_goal else restricted_tool_names
+        tool_options = {} if allowed_tools is None else {"allowed_tools": allowed_tools}
         if stop_requested is not None:
             tool_options["stop_requested"] = stop_requested
         if task_tools and tools_override is None:
@@ -478,8 +513,10 @@ def generate_chat_responses_stream_native(
             yield {"messages": messages, "status": "interrupted", "provider": provider_id}
             return
 
-        # Warn once when estimated context nears the model's window.
-        if context_window and current_usage and not _has_continuation_notice_been_shown(messages):
+        # Ordinary chats can call the continuation tool after the warning.
+        # Active Goals hand off at that boundary and receive an earlier reminder.
+        active_goal = task_tools and task_tools.active
+        if not active_goal and context_window and current_usage and not _has_continuation_notice_been_shown(messages):
             if total_tokens / context_window >= CONTEXT_WARN_THRESHOLD:
                 messages.append({
                     "role": "system",
@@ -507,7 +544,7 @@ def generate_chat_responses_stream_native(
             if idx is not None:
                 panel.refresh(messages, at_index=idx)
 
-        if task_tools and task_tools.active and context_window and total_tokens / context_window >= CONTEXT_WARN_THRESHOLD:
+        if active_goal and context_window and total_tokens / context_window >= CONTEXT_WARN_THRESHOLD:
             yield {"messages": messages, "status": "context_limit_reached", "provider": provider_id}
             return
 
@@ -520,7 +557,12 @@ def generate_chat_responses_stream_native(
             "provider": provider_id
         }
     
-    # Max iterations reached — yield special status so UI can show Continue button
+    if task_tools and tools_override is None and task_tools.needs_goal_start:
+        yield {"messages": messages, "status": "error", "provider": provider_id,
+               "error": "The model did not save the requested Goal. Retry the original message."}
+        return
+
+    # Max iterations reached — the desktop can offer Continue.
     yield {
         "messages": messages,
         "status": "max_iterations_reached",

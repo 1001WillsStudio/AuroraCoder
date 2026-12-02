@@ -452,7 +452,7 @@
 
 .history-drawer-search {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: 6px;
   margin: 12px 12px 8px;
   padding: 8px 10px;
@@ -462,16 +462,26 @@
   color: var(--text-secondary);
 }
 
-.history-drawer-search input {
+.history-drawer-search svg {
+  flex: none;
+  margin-top: 2px;
+}
+
+.history-drawer-search textarea {
   flex: 1;
+  min-width: 0;
+  padding: 0;
   background: none;
   border: none;
   color: var(--text-primary);
+  font: inherit;
   font-size: 0.8125rem;
+  line-height: 1.4;
+  resize: none;
   outline: none;
 }
 
-.history-drawer-search input::placeholder {
+.history-drawer-search textarea::placeholder {
   color: var(--text-tertiary);
 }
 
@@ -570,6 +580,18 @@
 }
 
 .history-drawer-item-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.history-message-result {
+  text-decoration: none;
+}
+
+.history-drawer-item-preview {
+  color: var(--text-secondary);
+  font-size: 0.75rem;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
