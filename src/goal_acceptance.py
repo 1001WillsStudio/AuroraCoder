@@ -4,12 +4,17 @@ import re
 from collections.abc import Iterator
 
 
+_LABEL = r"(?:acceptance criteria|验收条件|验收标准|验收项)"
 _HEADING = re.compile(
-    r"^ {0,3}(?:#{1,6}[ \t]+)?(?:acceptance criteria|验收条件|验收标准|验收项)\s*[:：]?(?:[ \t]+#+)?[ \t]*$",
+    r"^ {0,3}(?:#{1,6}[ \t]+)?"
+    rf"(?:(?P<bold>\*\*|__){_LABEL}\s*(?:[:：]\s*(?P=bold)|(?P=bold)\s*[:：]?)|{_LABEL}\s*[:：]?)"
+    r"(?:[ \t]+#+)?[ \t]*$",
     re.IGNORECASE,
 )
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-_ITEM = re.compile(r"^ {0,3}(?:(?:[-*+•]|[0-9]+[.)])[ \t]+|[0-9]+、[ \t]*)(.+)$")
+_ITEM = re.compile(
+    r"^ {0,3}(?:(?:[-*+•]|[0-9０-９]+[.)])[ \t]+|[0-9０-９]+[、．）][ \t]*)(.+)$"
+)
 _CHECKBOX = re.compile(r"^\[[ xX]\](?:[ \t]+|$)")
 
 
