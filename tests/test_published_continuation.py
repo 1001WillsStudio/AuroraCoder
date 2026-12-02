@@ -3,9 +3,11 @@
 import asyncio
 from uuid import uuid4
 
+import httpx
 import pytest
 
-from gateway import conversation_store, streaming
+from gateway import conversation_store, routes, streaming
+from gateway.api import app
 from gateway.conversation_store import CONTINUATION_PENDING, ConversationStore, GoalContinuation
 from src.message_provenance import TASK_RESUME_SOURCE, TURN_INPUT_RECEIPT
 from src.task_checklist import TaskCheckpointUpdate, TaskResume, TaskStart
@@ -33,7 +35,8 @@ def test_publication_is_exact_and_keeps_committed_inputs_until_the_successor(tmp
     assert store.get_metadata(successor)["continued_from"] == origin
     assert "continuation_launch" not in store.get_metadata(successor)
     assert store.pending_turn_inputs(origin) == []
-    for change in ({"source_turn_id": str(uuid4())}, {"receipt": "changed"}):
+    for change in ({"source_turn_id": str(uuid4())}, {"receipt": "changed"}, {"prompt": "Replacement"},
+                   {"options": {"model": "changed"}}):
         with pytest.raises(ValueError):
             store.publish_continuation(origin, **{**plan, **change})
 
@@ -86,6 +89,35 @@ def test_cancelling_waiting_successor_keeps_the_transcript_and_prevents_launch(t
     assert reopened.claim_continuation(successor, str(tmp_path)) is None
     assert reopened.latest_continuation(origin) == successor
     assert reopened.get_messages(successor)[-1][TURN_INPUT_RECEIPT] == "second-direction"
+
+
+def test_deleting_source_stops_only_the_unclaimed_successor(tmp_path):
+    store = ConversationStore(tmp_path)
+    source, _, pending = publish_fixture(store, tmp_path)
+    another, _, claimed = publish_fixture(store, tmp_path)
+    assert store.claim_continuation(claimed, str(tmp_path)) is not None
+    assert store.delete_conversation(source) == [source]
+    assert store.delete_conversation(another) == [another]
+    reopened = ConversationStore(tmp_path)
+    assert reopened.pending_continuations(str(tmp_path)) == []
+    assert reopened.get_metadata(pending)["status"] == "interrupted"
+    assert reopened.get_metadata(claimed)["status"] == "running"
+    assert reopened.get_messages(pending)[-1][TURN_INPUT_RECEIPT] == "second-direction"
+
+
+@pytest.mark.asyncio
+async def test_new_post_to_the_old_chat_cannot_replace_a_saved_waiting_successor(tmp_path, monkeypatch):
+    store = ConversationStore(tmp_path)
+    source, plan, pending = publish_fixture(store, tmp_path)
+    monkeypatch.setattr(routes, "store", store)
+    monkeypatch.setattr(routes, "active_streams", {})
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gateway") as client:
+        response = await client.post("/api/chat", json={"conversation_id": source, "message": "Send another task."},
+                                     headers={"X-Aurora-Turn-ID": str(uuid4())})
+    assert response.status_code == 409
+    assert response.json()["detail"] == {"code": "continuation_pending", "conversation_id": pending}
+    assert store.get_metadata(source)["accepted_turn_id"] == plan["source_turn_id"]
+    assert store.pending_continuations(str(tmp_path)) == [pending]
 
 
 def test_goal_recovers_after_ownership_move_but_before_worker_claim(tmp_path, monkeypatch):

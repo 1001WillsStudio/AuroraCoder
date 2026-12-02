@@ -283,6 +283,9 @@ async def _start_chat_turn(request: Request, body: dict, t0: float, t1: float, *
         if not receipt_retry or status in _REATTACHABLE_TURN_STATUSES:
             return _resume_conversation_stream(conversation_id, request, turn_id=turn_id)
     else:
+        successor = metadata.get("continued_to") if metadata.get("status") == "continued" else None
+        if successor and (store.get_metadata(successor) or {}).get("status") == CONTINUATION_PENDING:
+            raise HTTPException(status_code=409, detail={"code": "continuation_pending", "conversation_id": successor})
         if receipt_retry:
             body["retry"] = False
         # A replay or retry of an accepted turn already has its original

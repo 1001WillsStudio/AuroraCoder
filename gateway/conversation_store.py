@@ -57,7 +57,9 @@ GATEWAY_RESTARTED = "gateway_restarted"
 TURN_WRITE_INTERRUPTED = "turn_write_interrupted"
 CONTINUATION_PENDING = "continuation_pending"
 _PENDING_TURN_ID = "pending_turn_id"
-_PRIVATE_METADATA = frozenset({"accepted_turn_ids", "turn_inputs", "continuation_receipt", "continuation_launch", "fork_request"})
+_PRIVATE_METADATA = frozenset({
+    "accepted_turn_ids", "turn_inputs", "continuation_receipt", "continuation_fingerprint", "continuation_launch", "fork_request",
+})
 
 
 @dataclass(frozen=True)
@@ -775,6 +777,10 @@ class ConversationStore:
         prompt: str, provider: str | None, options: dict, goal: GoalContinuation | None = None,
     ) -> str:
         """Publish one recoverable successor after its transcript is durable."""
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError("A continuation prompt is required.")
+        fingerprint = sha256(json.dumps([source_turn_id, workspace, prompt, provider, options, asdict(goal) if goal else None],
+                                        sort_keys=True).encode()).hexdigest()
         with self._lock:
             source = self._index.get(source_id)
             if (not source or source.get("type") != "user_chat" or source.get("parent_id")
@@ -782,7 +788,8 @@ class ConversationStore:
                 raise ValueError("The original conversation turn is unavailable.")
             if source.get("status") == "continued":
                 child = source.get("continued_to")
-                if source.get("continuation_receipt") == receipt and child in self._index:
+                if (source.get("continuation_receipt") == receipt and child in self._index
+                        and source.get("continuation_fingerprint", fingerprint) == fingerprint):
                     return child
                 raise ValueError("The source turn already has a different continuation.")
             eligible = {"running", "completed", "max_iterations_reached", "context_limit_reached"} if goal else {"running"}
@@ -813,7 +820,7 @@ class ConversationStore:
                 "continuation_launch": launch,
             }
             previous = {**source, "status": "continued", "continued_to": successor_id,
-                        "continuation_receipt": receipt, "updated_at": now}
+                        "continuation_receipt": receipt, "continuation_fingerprint": fingerprint, "updated_at": now}
             if inputs:
                 previous["turn_inputs"] = self._released_turn_inputs(source.get("turn_inputs", {}), inputs)
             self._publish_transcript(successor_id, seed, [user_message_for_frontend(row["content"]) for row in seed],
@@ -823,12 +830,14 @@ class ConversationStore:
     def _pending_launch(self, conversation_id: str, workspace: str) -> dict | None:
         meta = self._index.get(conversation_id, {})
         launch = meta.get("continuation_launch")
-        if (meta.get("status") != CONTINUATION_PENDING or not isinstance(launch, dict)
+        if (meta.get("type") != "user_chat" or meta.get("parent_id") or meta.get("status") != CONTINUATION_PENDING
+                or not isinstance(launch, dict)
                 or launch.get("workspace") != workspace or not isinstance(launch.get("options"), dict)):
             return None
         source = self._index.get(meta.get("continued_from"))
-        if source is not None and (source.get("status") != "continued" or source.get("continued_to") != conversation_id
-                                   or source.get("accepted_turn_id") != launch.get("source_turn_id")):
+        if (source is None or source.get("type") != "user_chat" or source.get("parent_id")
+                or source.get("status") != "continued" or source.get("continued_to") != conversation_id
+                or source.get("accepted_turn_id") != launch.get("source_turn_id")):
             return None
         return launch
 
@@ -861,11 +870,16 @@ class ConversationStore:
             return True
 
     def _settle_continuation(self, conversation_id: str, status: str) -> None:
-        updated = {**self._index[conversation_id], "status": status}
-        updated.pop("continuation_launch", None)
+        updated = self._settled_continuation(self._index[conversation_id], status, datetime.now(timezone.utc).isoformat())
         index = {**self._index, conversation_id: updated}
         _atomic_write_json(self._index_path(), index)
         self._index = index
+
+    @staticmethod
+    def _settled_continuation(meta: dict, status: str, updated_at: str) -> dict:
+        updated = {**meta, "status": status, "updated_at": updated_at}
+        updated.pop("continuation_launch", None)
+        return updated
 
     def claim_continuation(self, conversation_id: str, workspace: str) -> tuple[dict, list[dict]] | None:
         """Claim one saved successor before dispatch so restart cannot replay it automatically."""
@@ -877,6 +891,7 @@ class ConversationStore:
             if (not seed or any(not isinstance(row, dict) or row.get("role") != "user"
                                 or not isinstance(row.get("content"), str) for row in seed)
                     or any(not row.get(TURN_INPUT_RECEIPT) for row in seed[1:])):
+                self._settle_continuation(conversation_id, "error")
                 raise ValueError("The saved successor does not have its original input.")
             options = dict(launch["options"])
             if (plan := launch.get("goal")) is not None:
@@ -1112,9 +1127,15 @@ class ConversationStore:
         """
         with self._lock:
             deleted_ids = self._ids_in_subtree_locked(conversation_id)
-            for cid in deleted_ids:
-                self._index.pop(cid, None)
-            self._save_index()
+            gone = set(deleted_ids)
+            now = datetime.now(timezone.utc).isoformat()
+            updated = {
+                cid: self._settled_continuation(meta, "interrupted", now)
+                if meta.get("status") == CONTINUATION_PENDING and meta.get("continued_from") in gone else meta
+                for cid, meta in self._index.items() if cid not in gone
+            }
+            _atomic_write_json(self._index_path(), updated)
+            self._index = updated
 
         for cid in deleted_ids:
             try:
