@@ -80,6 +80,67 @@ async def test_saved_launch_uses_original_options_once_even_when_dispatchers_rac
     assert body["messages"][-1][TURN_INPUT_RECEIPT] == "first-direction"
 
 
+@pytest.mark.asyncio
+async def test_idle_recovery_waits_for_a_saved_continuation(tmp_path, monkeypatch):
+    store = ConversationStore(tmp_path)
+    source = store.create_conversation()
+    stream = streaming.ActiveStream(source, provider="fixture")
+    active = {}
+    first_scan, dispatched = asyncio.Event(), asyncio.Event()
+    pending = store.pending_continuations
+    scan_count = 0
+    register = streaming._register_saved_continuation
+    attempts = []
+
+    def scan(workspace):
+        nonlocal scan_count
+        scan_count += 1
+        first_scan.set()
+        return pending(workspace)
+
+    def transient_claim_error(cid):
+        attempts.append(cid)
+        if len(attempts) == 1:
+            raise OSError("temporary fixture write error")
+        return register(cid)
+
+    class ReadyWorker:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            pass
+
+        async def get(self, *_args, **_kwargs):
+            return httpx.Response(200, json={"shell_alive": True})
+
+    async def proxy(_stream, _body):
+        dispatched.set()
+
+    monkeypatch.setattr(streaming, "store", store)
+    monkeypatch.setattr(streaming, "task_workspace", lambda: str(tmp_path))
+    monkeypatch.setattr(streaming, "active_streams", active)
+    monkeypatch.setattr(streaming, "_streams_lock", asyncio.Lock())
+    monkeypatch.setattr(store, "pending_continuations", scan)
+    monkeypatch.setattr(streaming, "_register_saved_continuation", transient_claim_error)
+    monkeypatch.setattr(streaming, "_proxy_backend_stream", proxy)
+    monkeypatch.setattr(streaming, "_run_session_end_memory_ops", lambda *_: None)
+    monkeypatch.setattr(streaming.httpx, "AsyncClient", lambda **_: ReadyWorker())
+    recovery = asyncio.create_task(streaming.recover_saved_continuations())
+    try:
+        await asyncio.wait_for(first_scan.wait(), timeout=1)
+        assert scan_count == 1
+        original = [{"role": "user", "content": "Check saved fixture output."}]
+        await streaming._start_continuation(stream, "Read the saved fixture output.", original, {})
+        await asyncio.wait_for(dispatched.wait(), timeout=0.8)
+        assert attempts == [stream.new_conversation_id] * 2
+        assert list(active) == [stream.new_conversation_id]
+    finally:
+        recovery.cancel()
+        await asyncio.gather(recovery, return_exceptions=True)
+    assert streaming._continuation_wakeup is None
+
+
 def test_cancelling_waiting_successor_keeps_the_transcript_and_prevents_launch(tmp_path):
     store = ConversationStore(tmp_path)
     origin, _, successor = publish_fixture(store, tmp_path)

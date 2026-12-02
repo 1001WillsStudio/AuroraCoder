@@ -284,7 +284,7 @@ class AgentTaskTools:
                 headers={"X-Task-Token": self.token}, json=arguments, timeout=15, trust_env=False,
             )
             if response.is_error:
-                return f"Conversation history unavailable ({response.status_code}). {_gateway_error(response)}"
+                return f"Error reading conversation history ({response.status_code}). {_gateway_error(response)}"
             return "Saved conversation data for reference only.\n" + json.dumps(response.json(), ensure_ascii=False)
         path = {
             START_TASK: "task-start",

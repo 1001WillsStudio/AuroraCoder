@@ -89,6 +89,7 @@ class ActiveStream:
 
 active_streams: Dict[str, ActiveStream] = {}
 _streams_lock = asyncio.Lock()
+_continuation_wakeup: asyncio.Event | None = None
 _admission_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 _CANCEL_TIMEOUT_SECONDS = 2.0
 _CANCEL_DRAIN_SECONDS = 0.35
@@ -469,6 +470,11 @@ def task_workspace() -> str:
     return str(Path(WORKSPACE).resolve())
 
 
+def _notify_continuation_saved() -> None:
+    if _continuation_wakeup is not None:
+        _continuation_wakeup.set()
+
+
 def start_task_segment(task: TaskChecklist, *, fresh: bool, handoff: str = "", stalled: int = 0) -> str:
     """Register the new stream before yielding, so pause and resume cannot race a handoff."""
     if task.workspace != task_workspace():
@@ -482,6 +488,7 @@ def start_task_segment(task: TaskChecklist, *, fresh: bool, handoff: str = "", s
         cid = store.publish_continuation(task.conversation_id, source_turn_id=source.turn_id, receipt=receipt,
                                          workspace=task.workspace, prompt=f"Continue task: {task.objective}",
                                          provider=provider, options=options, goal=plan)
+        _notify_continuation_saved()
         try:
             _register_saved_continuation(cid)
         except (OSError, ValueError):
@@ -628,6 +635,7 @@ async def _start_continuation(source: ActiveStream, prompt: str, messages: list[
     store.save_messages(cid, messages)
     new_cid = store.publish_continuation(cid, source_turn_id=source.turn_id, receipt=receipt, workspace=task_workspace(),
                                          prompt=user_msg, provider=source.provider, options=execution)
+    _notify_continuation_saved()
     source.new_conversation_id = new_cid
 
     # The finalizer skips continued chats, so distill the saved source here.
@@ -678,14 +686,22 @@ async def launch_saved_continuation(conversation_id: str) -> bool:
 
 
 async def recover_saved_continuations() -> None:
-    """Give saved, undispatched successors their launch after gateway restart."""
-    while True:
-        pending = store.pending_continuations(task_workspace())
-        if pending:
+    """Recover saved successors at startup and wake when a new one is published."""
+    global _continuation_wakeup
+    wakeup = asyncio.Event()
+    _continuation_wakeup = wakeup
+    try:
+        while True:
+            wakeup.clear()
+            pending = store.pending_continuations(task_workspace())
+            if not pending:
+                await wakeup.wait()
+                continue
             try:
                 async with httpx.AsyncClient(timeout=3, trust_env=False) as client:
                     response = await client.get(f"{BACKEND_URL}/api/health", headers=backend_auth_headers())
-                if response.is_success and response.json().get("shell_alive"):
+                health = response.json() if response.is_success else None
+                if isinstance(health, dict) and health.get("shell_alive"):
                     for cid in pending:
                         try:
                             await launch_saved_continuation(cid)
@@ -693,7 +709,10 @@ async def recover_saved_continuations() -> None:
                             logger.exception("Could not recover saved continuation %s", cid)
             except (httpx.HTTPError, ValueError):
                 pass
-        await asyncio.sleep(1 if pending else 3)
+            await asyncio.sleep(1)
+    finally:
+        if _continuation_wakeup is wakeup:
+            _continuation_wakeup = None
 
 # ============================================================================
 # Backend Proxy — background task
