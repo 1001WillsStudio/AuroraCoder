@@ -256,10 +256,46 @@ def test_goal_recovers_after_ownership_move_but_before_worker_claim(tmp_path, mo
     assert options["task_state"]["progress"]["items"][0]["evidence"] == "Observed exit zero"
     assert options["task_state"]["terminal_jobs"] == ["persistent-fixture-handle"]
     assert seed[0]["source"] == TASK_RESUME_SOURCE
+    assert reopened.get_frontend_messages(successor)[0]["source"] == TASK_RESUME_SOURCE
     assert seed[1][TURN_INPUT_RECEIPT] == "accepted-direction" and len(seed) == 2
     assert transferred.steering_history[0].applied_to == successor
     assert reopened.tasks.find(goal.id).revision == transferred.revision
     assert reopened.claim_continuation(successor, str(tmp_path)) is None
+
+
+@pytest.mark.asyncio
+async def test_saved_goal_continues_with_a_legacy_user_reply_without_a_receipt(tmp_path, monkeypatch):
+    store = ConversationStore(tmp_path)
+    source = store.create_conversation()
+    store.update_status(source, "completed")
+    task = store.tasks.start(source, TaskStart(objective="Verify the fixture", items=["Read the result"]),
+                             str(tmp_path), "Verify the fixture", TaskResume())
+    queued = store.tasks.queue_steering(task, "Read the first saved output.", "queued-direction")
+    paused = store.tasks.save(queued, status="paused")
+    goal = store.tasks.reopen(paused, "Then read the new output.", TaskResume(), None)
+    plan = GoalContinuation(goal.id, goal.revision, "Continue together", 0)
+    successor = store.publish_continuation(source, source_turn_id=None, receipt="legacy-goal-handoff",
+                                           workspace=str(tmp_path), prompt="Continue the fixture", provider="fixture",
+                                           options={"model": "chosen"}, goal=plan)
+    reopened = ConversationStore(tmp_path)
+    monkeypatch.setattr(streaming, "store", reopened)
+    monkeypatch.setattr(streaming, "task_workspace", lambda: str(tmp_path))
+    monkeypatch.setattr(streaming, "WORKSPACE", tmp_path)
+    monkeypatch.setattr(streaming, "active_streams", {})
+    monkeypatch.setattr(streaming, "_streams_lock", asyncio.Lock())
+    calls = []
+
+    async def proxy(_stream, body):
+        calls.append(body)
+
+    monkeypatch.setattr(streaming, "_proxy_backend_stream", proxy)
+    assert await streaming.launch_saved_continuation(successor)
+    await streaming.active_streams[successor].task
+    assert len(calls) == 1 and calls[0]["message"] == "Then read the new output."
+    assert calls[0].get("message_receipt") is None
+    assert calls[0]["messages"][-1][TURN_INPUT_RECEIPT] == "queued-direction"
+    assert [entry.applied_to for entry in reopened.tasks.find(goal.id).steering_history] == [successor, successor]
+    assert not await streaming.launch_saved_continuation(successor)
 
 
 @pytest.mark.parametrize("stalled", [0, 1])

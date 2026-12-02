@@ -20,9 +20,10 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, TYPE_CHECKING
 
 from src.message_provenance import TASK_RESUME_SOURCE, TURN_INPUT_RECEIPT
+from src.task_checklist import TaskResume
 from gateway.attached_files import (
     ATTACHED_FILES_START,
     apply_attached_files,
@@ -36,6 +37,9 @@ from gateway.task_instruction_display import (
     strip_task_instruction,
     user_message_for_frontend,
 )
+
+if TYPE_CHECKING:
+    from gateway.task_checklist import TaskChecklist
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +72,7 @@ class GoalContinuation:
     revision: int
     handoff: str
     stalled: int
+    manual_resume: bool = False
 
 TITLE_MAX_LENGTH = 100
 _CONVERSATION_ID = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}\Z")
@@ -246,6 +251,13 @@ def _fork_tool_rounds(messages: list[dict]) -> list[dict]:
             message.pop(TURN_INPUT_RECEIPT, None)
             result.append(message)
     return result
+
+
+def _frontend_user_message(content: Any, source: str | None = None) -> dict:
+    message = user_message_for_frontend(content)
+    if source:
+        message["source"] = source
+    return message
 
 
 def _atomic_write_json(path: Path, data: Any) -> None:
@@ -750,7 +762,8 @@ class ConversationStore:
             raw = [row for row in self.get_messages(source_id) if isinstance(row, dict)]
             frontend = [row for row in self.get_frontend_messages(source_id) if isinstance(row, dict)]
             if not frontend:
-                frontend = [user_message_for_frontend(row.get("content")) if row.get("role") == "user" else row.copy()
+                frontend = [_frontend_user_message(row.get("content"), row.get("source"))
+                            if row.get("role") == "user" else row.copy()
                             for row in raw if row.get("role") == "user"
                             or (row.get("role") == "assistant" and not row.get("tool_calls"))]
             if before_user_message is not None:
@@ -779,7 +792,11 @@ class ConversationStore:
         """Publish one recoverable successor after its transcript is durable."""
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("A continuation prompt is required.")
-        fingerprint = sha256(json.dumps([source_turn_id, workspace, prompt, provider, options, asdict(goal) if goal else None],
+        plan = asdict(goal) if goal else None
+        manual_resume = goal is not None and goal.manual_resume
+        if plan is not None and not manual_resume:
+            plan.pop("manual_resume")
+        fingerprint = sha256(json.dumps([source_turn_id, workspace, prompt, provider, options, plan],
                                         sort_keys=True).encode()).hexdigest()
         with self._lock:
             source = self._index.get(source_id)
@@ -788,12 +805,16 @@ class ConversationStore:
                 raise ValueError("The original conversation turn is unavailable.")
             if source.get("status") == "continued":
                 child = source.get("continued_to")
-                if (source.get("continuation_receipt") == receipt and child in self._index
-                        and source.get("continuation_fingerprint", fingerprint) == fingerprint):
-                    return child
-                raise ValueError("The source turn already has a different continuation.")
+                if source.get("continuation_receipt") == receipt:
+                    if child in self._index and source.get("continuation_fingerprint", fingerprint) == fingerprint:
+                        return child
+                    raise ValueError("The saved continuation could not be replayed.")
+                if not manual_resume or self._pending_launch(child, workspace) is not None:
+                    raise ValueError("The source turn already has a different continuation.")
             eligible = {"running", "completed", "max_iterations_reached", "context_limit_reached",
                         "completion_budget_reached"} if goal else {"running"}
+            if manual_resume:
+                eligible.update({"error", "interrupted", "continued"})
             if source.get("status") not in eligible:
                 raise ValueError("Only the current running turn can publish a continuation.")
 
@@ -804,7 +825,8 @@ class ConversationStore:
             launch = {"workspace": workspace, "options": options, "source_turn_id": source_turn_id}
             if goal is not None:
                 task = self.tasks.find(goal.goal_id)
-                if (task is None or task.status != "active" or task.conversation_id != source_id
+                expected_status = "paused" if manual_resume else "active"
+                if (task is None or task.status != expected_status or task.conversation_id != source_id
                         or task.workspace != workspace or task.revision != goal.revision):
                     raise ValueError("The Goal changed before its continuation could be saved.")
                 _, queued = task.split_steering_at_pending()
@@ -812,7 +834,7 @@ class ConversationStore:
                 inputs = [record for record in inputs if record[TURN_INPUT_RECEIPT] not in task_receipts]
                 inputs.extend(entry.as_message() for entry in queued)
                 first["source"] = TASK_RESUME_SOURCE
-                launch["goal"] = asdict(goal)
+                launch["goal"] = plan
             seed = [first, *[{**message, "ts": now} for message in inputs]]
             successor = {
                 "id": successor_id, "type": "user_chat", "parent_id": None, "session_id": None,
@@ -824,11 +846,12 @@ class ConversationStore:
                         "continuation_receipt": receipt, "continuation_fingerprint": fingerprint, "updated_at": now}
             if inputs:
                 previous["turn_inputs"] = self._released_turn_inputs(source.get("turn_inputs", {}), inputs)
-            self._publish_transcript(successor_id, seed, [user_message_for_frontend(row["content"]) for row in seed],
+            frontend = [_frontend_user_message(row["content"], row.get("source")) for row in seed]
+            self._publish_transcript(successor_id, seed, frontend,
                                      {source_id: previous, successor_id: successor})
             return successor_id
 
-    def _pending_launch(self, conversation_id: str, workspace: str) -> dict | None:
+    def _pending_launch(self, conversation_id: str | None, workspace: str) -> dict | None:
         meta = self._index.get(conversation_id, {})
         launch = meta.get("continuation_launch")
         if (meta.get("type") != "user_chat" or meta.get("parent_id") or meta.get("status") != CONTINUATION_PENDING
@@ -846,14 +869,32 @@ class ConversationStore:
         with self._lock:
             return [cid for cid in self._index if self._pending_launch(cid, workspace) is not None]
 
+    def _goal_for_launch(self, conversation_id: str, workspace: str,
+                         plan: Any) -> tuple["TaskChecklist", GoalContinuation] | None:
+        if not isinstance(plan, dict) or not isinstance(plan.get("goal_id"), str):
+            return None
+        try:
+            goal = GoalContinuation(**plan)
+        except TypeError:
+            return None
+        task = self.tasks.find(goal.goal_id)
+        if task is None or task.workspace != workspace or type(goal.manual_resume) is not bool:
+            return None
+        if task.conversation_id == conversation_id:
+            return (task, goal) if task.status == "active" else None
+        expected_status = "paused" if goal.manual_resume else "active"
+        if (task.conversation_id == self._index[conversation_id].get("continued_from")
+                and task.revision == goal.revision and task.status == expected_status):
+            return task, goal
+        return None
+
     def pending_goal_continuations(self, workspace: str) -> dict[str, str]:
         with self._lock:
             pending = {}
             for cid in self._index:
                 launch = self._pending_launch(cid, workspace)
-                goal = launch.get("goal") if launch else None
-                if isinstance(goal, dict) and isinstance(goal.get("goal_id"), str):
-                    pending[goal["goal_id"]] = cid
+                if launch and (owner := self._goal_for_launch(cid, workspace, launch.get("goal"))):
+                    pending[owner[0].id] = cid
             return pending
 
     def stop_pending_continuation(self, conversation_id: str, workspace: str) -> bool:
@@ -861,12 +902,9 @@ class ConversationStore:
             launch = self._pending_launch(conversation_id, workspace)
             if launch is None:
                 return False
-            if isinstance(goal := launch.get("goal"), dict):
-                task = self.tasks.find(goal.get("goal_id"))
-                if task and task.workspace == workspace and task.status == "active" and task.conversation_id in {
-                    self._index[conversation_id].get("continued_from"), conversation_id,
-                }:
-                    self.tasks.save(task, status="paused", reason="interrupted")
+            if owner := self._goal_for_launch(conversation_id, workspace, launch.get("goal")):
+                task, _ = owner
+                self.tasks.save(task, status="paused", reason="interrupted")
             self._settle_continuation(conversation_id, "interrupted")
             return True
 
@@ -889,35 +927,29 @@ class ConversationStore:
             if launch is None:
                 return None
             seed = self.get_messages(conversation_id)
+            plan = launch.get("goal")
             if (not seed or any(not isinstance(row, dict) or row.get("role") != "user"
                                 or not isinstance(row.get("content"), str) for row in seed)
-                    or any(not row.get(TURN_INPUT_RECEIPT) for row in seed[1:])):
+                    or (plan is None and any(not row.get(TURN_INPUT_RECEIPT) for row in seed[1:]))):
                 self._settle_continuation(conversation_id, "error")
                 raise ValueError("The saved successor does not have its original input.")
             options = dict(launch["options"])
-            if (plan := launch.get("goal")) is not None:
-                if not isinstance(plan, dict) or not isinstance(plan.get("goal_id"), str):
+            if plan is not None:
+                owner = self._goal_for_launch(conversation_id, workspace, plan)
+                if owner is None:
                     self._settle_continuation(conversation_id, "interrupted")
                     return None
-                try:
-                    goal = GoalContinuation(**plan)
-                except TypeError:
-                    self._settle_continuation(conversation_id, "interrupted")
-                    return None
-                task = self.tasks.find(goal.goal_id)
-                if task is None or task.workspace != workspace or task.status != "active":
-                    self._settle_continuation(conversation_id, "interrupted")
-                    return None
+                task, goal = owner
                 if task.conversation_id != conversation_id:
-                    if (task.conversation_id != self._index[conversation_id].get("continued_from")
-                            or task.revision != goal.revision):
-                        self._settle_continuation(conversation_id, "interrupted")
-                        return None
                     applied, queued = task.split_steering_at_pending()
                     delivered = [entry.model_copy(update={"applied_to": conversation_id}) for entry in queued]
+                    resume_changes = {}
+                    if goal.manual_resume:
+                        resume_changes = {"status": "active", "options": TaskResume.model_validate(options),
+                                          "progress": task.progress.model_copy(update={"blocker": ""})}
                     task = self.tasks.save(task, conversation_ids=[*task.conversation_ids, conversation_id],
                                            handoff=goal.handoff, stalled=goal.stalled, reason="",
-                                           steering_entries=[*applied, *delivered])
+                                           steering_entries=[*applied, *delivered], **resume_changes)
                 options["task_state"] = task.prompt_state()
             provider = self._index[conversation_id].get("provider_id")
             self._settle_continuation(conversation_id, "running")
@@ -1093,9 +1125,7 @@ class ConversationStore:
         on ``taskInstruction`` / ``attachedFiles``, so a reload still
         shows what was applied.
         """
-        new_user_msg = user_message_for_frontend(raw_content)
-        if source:
-            new_user_msg["source"] = source
+        new_user_msg = _frontend_user_message(raw_content, source)
         existing = self.get_frontend_messages(conversation_id)
         if existing:
             existing.append(new_user_msg)

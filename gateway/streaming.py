@@ -475,17 +475,25 @@ def _notify_continuation_saved() -> None:
         _continuation_wakeup.set()
 
 
-def start_task_segment(task: TaskChecklist, *, fresh: bool, handoff: str = "", stalled: int = 0) -> str:
+def start_task_segment(task: TaskChecklist, *, fresh: bool, handoff: str = "", stalled: int = 0,
+                       resume_options: TaskResume | None = None) -> str:
     """Register the new stream before yielding, so pause and resume cannot race a handoff."""
     if task.workspace != task_workspace():
         raise TaskConflict("Reopen the task in its original workspace before resuming.")
-    provider = task.options.provider_id or task.options.provider
+    selected = resume_options or task.options
+    provider = selected.provider_id or selected.provider
     source = active_streams.get(task.conversation_id)
-    if fresh and task.status == "active" and source and source.task_active:
-        plan = GoalContinuation(task.id, task.revision, handoff, stalled)
-        receipt = hashlib.sha256(f"goal:{task.id}:{task.revision}:{source.run_id}".encode()).hexdigest()
-        options = {**task.options.model_dump(exclude_none=True), "max_iterations": get_max_iterations()}
-        cid = store.publish_continuation(task.conversation_id, source_turn_id=source.turn_id, receipt=receipt,
+    manual_resume = task.status == "paused"
+    if fresh and (manual_resume or (source and source.task_active)):
+        plan = GoalContinuation(task.id, task.revision, handoff, stalled, manual_resume=manual_resume)
+        if manual_resume:
+            turn = (store.get_metadata(task.conversation_id) or {}).get("accepted_turn_id")
+            receipt = str(uuid.uuid4())
+        else:
+            turn = source.turn_id
+            receipt = hashlib.sha256(f"goal:{task.id}:{task.revision}:{source.run_id}".encode()).hexdigest()
+        options = {**selected.model_dump(exclude_none=True), "max_iterations": get_max_iterations()}
+        cid = store.publish_continuation(task.conversation_id, source_turn_id=turn, receipt=receipt,
                                          workspace=task.workspace, prompt=f"Continue task: {task.objective}",
                                          provider=provider, options=options, goal=plan)
         _notify_continuation_saved()
@@ -673,7 +681,7 @@ def _register_saved_continuation(conversation_id: str) -> bool:
         body.update(messages=[], workspace_tree=tree)
     if len(seed) > 1:
         successor.task_request = seed[-1]["content"]
-        body.update(messages=seed[:-1], message_receipt=seed[-1][TURN_INPUT_RECEIPT])
+        body.update(messages=seed[:-1], message_receipt=seed[-1].get(TURN_INPUT_RECEIPT))
     elif task:
         body["message_source"] = TASK_RESUME_SOURCE
     else:

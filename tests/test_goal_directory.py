@@ -2,10 +2,12 @@
 
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 
 from gateway import api, routes, streaming
-from gateway.conversation_store import ConversationStore, GoalContinuation
+from gateway.conversation_store import CONTINUATION_PENDING, ConversationStore, GoalContinuation
+from src.message_provenance import TASK_RESUME_SOURCE, TURN_INPUT_RECEIPT
 from src.task_checklist import TaskCheckpointUpdate, TaskEdit, TaskResume, TaskStart
 
 
@@ -157,6 +159,64 @@ def test_pause_can_stop_a_saved_goal_successor_before_dispatch(tmp_path, monkeyp
     reopened = ConversationStore(tmp_path / "conversations")
     assert reopened.claim_continuation(successor, str(tmp_path)) is None
     assert reopened.get_messages(successor)[-1]["content"] == "Keep the already accepted direction."
+
+
+@pytest.mark.parametrize("stop_waiting", [False, True])
+def test_manual_goal_resume_saves_exact_execution_before_gateway_loss(tmp_path, monkeypatch, stop_waiting):
+    store, client, headers = fixture_gateway(tmp_path, monkeypatch)
+    monkeypatch.setattr(streaming, "WORKSPACE", tmp_path)
+    monkeypatch.setattr(streaming, "active_streams", routes.active_streams)
+    monkeypatch.setattr(streaming, "_register_saved_continuation", lambda _child: False)
+    source = store.create_conversation()
+    turn = str(uuid4())
+    store.update_status(source, "interrupted", accepted_turn_id=turn)
+    task = store.tasks.start(source, TaskStart(objective="Verify release", items=["Check build", "Check package"]),
+                             str(tmp_path), "Verify the saved release", TaskResume(provider="fixture", model="previous"))
+    task = store.tasks.checkpoint(task, TaskCheckpointUpdate(items=[{"text": "Check build", "evidence": "Build passed"}],
+                                                           blocker="Wait for the package index."))
+    first, second = str(uuid4()), str(uuid4())
+    task = store.tasks.queue_steering(task, "Retain the build evidence.", first)
+    task = store.tasks.queue_steering(task, "Check the package again.", second)
+    task = store.tasks.save(task, status="paused", terminal_jobs=["fixture-package-job"])
+    goal_path = f"/api/goals/{task.id}"
+    settings = {"goal_id": task.id, "revision": task.revision, "provider_id": "fixture", "model": "selected"}
+    path = f"/api/conversations/{source}/task/resume"
+    result = client.post(path, headers=headers, json=settings).raise_for_status().json()
+    child = result["conversation_id"]
+    assert child != source and store.get_metadata(child)["status"] == CONTINUATION_PENDING
+    assert store.get_metadata(source)["accepted_turn_id"] == turn
+    assert store.latest_continuation(source) == child
+    snapshot = client.get(goal_path, headers=headers).raise_for_status().json()["task"]
+    assert snapshot["id"] == task.id and snapshot["conversation_id"] == child and snapshot["status"] == "active"
+    assert [row["id"] for row in client.get("/api/goals?status=active", headers=headers).raise_for_status().json()["goals"]] == [task.id]
+    assert client.post(path, headers=headers, json=settings).raise_for_status().json() == result
+    assert client.post(f"/api/conversations/{child}/task/resume", headers=headers, json=settings).raise_for_status().json() == result
+    assert client.put(f"/api/conversations/{source}/task", headers=headers,
+                      json={"revision": task.revision, "objective": "Overwrite the waiting task"}).status_code == 409
+    if stop_waiting:
+        stopped = client.post(goal_path + "/pause", headers=headers, json={
+            "conversation_id": child, "revision": snapshot["revision"],
+        }).raise_for_status().json()["task"]
+        assert stopped["conversation_id"] == source and stopped["status"] == "paused"
+        assert client.post(path, headers=headers, json=settings).status_code == 409
+        result = client.post(path, headers=headers, json={**settings, "revision": stopped["revision"]}).raise_for_status().json()
+        assert result["conversation_id"] != child
+        assert store.claim_continuation(child, str(tmp_path)) is None
+        child = result["conversation_id"]
+        assert store.latest_continuation(source) == child
+
+    reopened = ConversationStore(tmp_path / "conversations")
+    assert reopened.recover_running_after_restart() == 0
+    options, seed = reopened.claim_continuation(child, str(tmp_path))
+    assert options["model"] == "selected" and options["provider_id"] == "fixture"
+    assert options["task_state"]["progress"]["items"][0]["evidence"] == "Build passed"
+    assert options["task_state"]["progress"]["blocker"] == ""
+    assert options["task_state"]["terminal_jobs"] == ["fixture-package-job"]
+    assert seed[0]["source"] == TASK_RESUME_SOURCE
+    assert [row[TURN_INPUT_RECEIPT] for row in seed[1:]] == [first, second]
+    saved = reopened.tasks.find(task.id)
+    assert saved.options.model == "selected" and saved.conversation_ids == [source, child]
+    assert reopened.claim_continuation(child, str(tmp_path)) is None
 
 
 def test_receipt_is_bound_to_the_submitting_run_and_survives_source_deletion(tmp_path, monkeypatch):

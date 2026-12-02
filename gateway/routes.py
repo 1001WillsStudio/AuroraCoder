@@ -883,15 +883,13 @@ def _visible_goal(goal_id: str) -> TaskChecklist | None:
 
 def _goal_snapshot(task: TaskChecklist) -> dict:
     snapshot = task.public()
-    pending = None
-    if task.status == "active":
+    pending = store.pending_goal_continuations(task.workspace).get(task.id) if task.status != "completed" else None
+    if pending:
+        snapshot.update(conversation_id=pending, status="active", reason="")
+    elif task.status == "active":
         owner = active_streams.get(task.conversation_id)
         if owner is None or owner.finished or owner.new_conversation_id:
-            pending = store.pending_goal_continuations(task.workspace).get(task.id)
-            if pending:
-                snapshot["conversation_id"] = pending
-            else:
-                snapshot.update(status="paused", reason="interrupted")
+            snapshot.update(status="paused", reason="interrupted")
         elif owner.task_active:
             snapshot["active_run_id"] = owner.run_id
     chats = [*task.conversation_ids, pending] if pending and pending not in task.conversation_ids else task.conversation_ids
@@ -916,7 +914,11 @@ async def list_goals(
         if not meta:
             continue
         waiting = task.id in pending
-        display_status = "paused" if task.status == "active" and task.conversation_id not in active_streams and not waiting else task.status
+        display_status = task.status
+        if waiting:
+            display_status = "active"
+        elif task.status == "active" and task.conversation_id not in active_streams:
+            display_status = "paused"
         if (status is not None and status != display_status) or (query and query not in task.objective.casefold()):
             continue
         goals.append({"id": task.id, "conversation_id": pending.get(task.id, task.conversation_id) if waiting else task.conversation_id,
@@ -1032,6 +1034,8 @@ async def edit_task(conversation_id: str, edit: TaskEdit, create_only: bool = Fa
             return {"task": saved.public()}
         if saved or current:
             raise HTTPException(status_code=409, detail="This creation address belongs to another Goal or request.")
+    if current and current.id in store.pending_goal_continuations(workspace):
+        raise HTTPException(status_code=409, detail="Pause the saved Goal run before editing.")
     _task_for_conversation(conversation_id)
     if conversation_id in active_streams:
         raise HTTPException(status_code=409, detail="Wait for the conversation to stop before editing.")
@@ -1057,8 +1061,12 @@ class GoalResumeRequest(TaskResume):
 @app.post("/api/conversations/{conversation_id}/task/resume")
 async def resume_task(conversation_id: str, options: GoalResumeRequest):
     current = store.tasks.get(conversation_id)
-    if options.goal_id is not None and (current is None or current.id != options.goal_id
-                                       or _visible_goal(options.goal_id) is None):
+    target = _visible_goal(options.goal_id) if options.goal_id is not None else current
+    if target and target.workspace == task_workspace():
+        pending = store.pending_goal_continuations(target.workspace).get(target.id)
+        if pending and conversation_id in {target.conversation_id, pending}:
+            return {"conversation_id": pending}
+    if options.goal_id is not None and (target is None or current is None or current.id != target.id):
         raise HTTPException(status_code=404, detail="Goal not found in this conversation.")
     task = _task_for_conversation(conversation_id)
     if not task:
@@ -1073,13 +1081,17 @@ async def resume_task(conversation_id: str, options: GoalResumeRequest):
     try:
         if task.workspace != task_workspace():
             raise TaskConflict("Reopen the task in its original workspace before resuming.")
-        progress = task.progress.model_copy(update={"blocker": ""})
         settings = options.model_dump(exclude={"goal_id", "revision"}, exclude_unset=True)
-        task = store.tasks.save(task, options=TaskResume(**settings) if settings else task.options,
-                                progress=progress)
-        cid = start_task_segment(task, fresh=task.started, handoff=task.handoff)
-    except TaskConflict as exc:
+        selected = TaskResume(**settings) if settings else task.options
+        if not task.started:
+            progress = task.progress.model_copy(update={"blocker": ""})
+            task = store.tasks.save(task, options=selected, progress=progress)
+        cid = start_task_segment(task, fresh=task.started, handoff=task.handoff, resume_options=selected)
+    except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except OSError as exc:
+        logger.exception("Could not persist the resumed Goal %s", task.id)
+        raise HTTPException(status_code=503, detail="Could not save the Goal run. Reload the Goal and retry.") from exc
     return {"conversation_id": cid}
 
 

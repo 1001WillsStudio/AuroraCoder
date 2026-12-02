@@ -163,8 +163,10 @@ export default function GoalDirectory({ conversationId, onOpenConversation, onVi
       </button>
       {open && <div className="goal-directory-body" id={panel}>
         {(selected || editor) && <button type="button" disabled={busy} onClick={back}>{t('goal.back')}</button>}
-        {error && <p role="status">{t(error)} {error === 'goal.loadFailed' && (
-          <button type="button" onClick={() => refresh(value => value + 1)}>{t('goal.retry')}</button>
+        {error && <p role="status">{t(error)} {(error === 'goal.loadFailed' || (selected && error === 'goal.actionFailed')) && (
+          <button type="button" onClick={() => refresh(value => value + 1)}>
+            {t(error === 'goal.actionFailed' ? 'goal.refresh' : 'goal.retry')}
+          </button>
         )}</p>}
         {selected && (detail?.id === selected ? <>
           <TaskCard key={detail.id} task={detail} conversationId={conversationId} onOpenConversation={onOpenConversation} initiallyExpanded />
