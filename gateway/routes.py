@@ -41,7 +41,8 @@ except ImportError:
     ConfigManager = None
 
 from gateway.conversation_store import (
-    CONTINUATION_PENDING, ForkConflict, store, frontend_messages_for_status, messages_for_retry, require_conversation_id,
+    CONTINUATION_PENDING, ConversationWorkspaceMismatch, ForkConflict, store, frontend_messages_for_status,
+    messages_for_retry, require_conversation_id,
 )
 from gateway.goal_activity import page_goal_activity
 from gateway.goal_directory import page_goals
@@ -334,6 +335,7 @@ async def _start_chat_turn(request: Request, body: dict, t0: float, t1: float, *
         provider_id=body.get("provider"),
         conv_type=conv_type,
         parent_id=parent_id,
+        workspace=task_workspace(),
     )
 
     t2 = time.perf_counter()
@@ -1073,7 +1075,9 @@ async def edit_task(conversation_id: str, edit: TaskEdit, create_only: bool = Fa
         raise HTTPException(status_code=409, detail="Wait for the conversation to stop before editing.")
     metadata = store.get_metadata(conversation_id)
     if metadata is None:
-        store.create_conversation(conversation_id=conversation_id)
+        store.create_conversation(conversation_id=conversation_id, workspace=workspace)
+    elif store.get_metadata(conversation_id, workspace=workspace) is None:
+        raise ConversationWorkspaceMismatch("Reopen this conversation in its original workspace.")
     elif metadata["type"] != "user_chat" or (create_only and metadata.get("parent_id")):
         raise HTTPException(status_code=409, detail="A task needs a main conversation.")
     elif create_only and store.get_messages(conversation_id):
@@ -1608,6 +1612,7 @@ async def save_conversation(conversation_id: str, body: ConversationSave):
         session_id=body.session_id,
         provider_id=body.provider_id,
         conv_type=body.type,
+        workspace=task_workspace(),
     )
     store.save_messages(conversation_id, body.messages)
     store.update_status(conversation_id, body.status)

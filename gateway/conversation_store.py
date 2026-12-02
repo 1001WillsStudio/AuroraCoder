@@ -63,6 +63,7 @@ CONTINUATION_PENDING = "continuation_pending"
 _PENDING_TURN_ID = "pending_turn_id"
 _PRIVATE_METADATA = frozenset({
     "accepted_turn_ids", "turn_inputs", "continuation_receipt", "continuation_fingerprint", "continuation_launch", "fork_request",
+    "workspace_scope",
 })
 
 
@@ -85,6 +86,10 @@ _PORTABLE_TRACE_PREFIX = "~memory-maintenance~"
 
 class InvalidConversationId(ValueError):
     """An ID that cannot be used as an unambiguous transcript filename."""
+
+
+class ConversationWorkspaceMismatch(ValueError):
+    """A new turn attempted to write a chat owned by another workspace."""
 
 
 class ForkConflict(ValueError):
@@ -512,12 +517,13 @@ class ConversationStore:
         session_id: Optional[str] = None,
         provider_id: Optional[str] = None,
         conv_type: str = "user_chat",
+        workspace: str | None = None,
     ) -> str:
         """
         Create a new conversation and return its ID.
 
-        Idempotent: if *conversation_id* already exists, returns it unchanged
-        (supports the resume / continue flow).
+        Idempotent for the original workspace. Older unscoped records stay
+        readable and can be reopened.
 
         The ``title`` key is intentionally NOT set here — it is only ever
         extracted from the actual message list by ``save_messages`` or
@@ -527,7 +533,9 @@ class ConversationStore:
         now = datetime.now(timezone.utc).isoformat()
 
         with self._lock:
-            if cid in self._index:
+            if (existing := self._index.get(cid)) is not None:
+                if workspace is not None and existing.get("workspace_scope") not in (None, workspace):
+                    raise ConversationWorkspaceMismatch("Reopen this conversation in its original workspace.")
                 return cid
             if any(key.lower() == cid.lower() for key in self._index):
                 raise InvalidConversationId("Conversation ID differs only in letter case")
@@ -542,6 +550,8 @@ class ConversationStore:
                 "created_at": now,
                 "updated_at": now,
             }
+            if workspace is not None and conv_type == "user_chat" and not parent_id:
+                self._index[cid]["workspace_scope"] = workspace
             self._save_index()
 
         logger.info(f"[store] Created conversation {cid[:8]}... (type={conv_type})")
@@ -755,6 +765,7 @@ class ConversationStore:
             source = self._index.get(source_id)
             task = self.tasks.get(source_id)
             if (not source or source.get("type") != "user_chat" or source.get("parent_id")
+                    or source.get("workspace_scope") not in (None, workspace)
                     or (task is not None and task.workspace != workspace)):
                 raise KeyError(source_id)
             if source.get("status") in {"running", CONTINUATION_PENDING}:
@@ -781,7 +792,7 @@ class ConversationStore:
             successor = {"id": fork_id, "type": "user_chat", "parent_id": None, "session_id": None,
                          "status": "completed", "provider_id": source.get("provider_id"),
                          "title": _extract_title(raw), "created_at": now, "updated_at": now,
-                         "forked_from_id": source_id, "fork_request": request}
+                         "forked_from_id": source_id, "fork_request": request, "workspace_scope": workspace}
             self._publish_transcript(fork_id, raw, sanitize_frontend_messages(frontend), {fork_id: successor})
             return fork_id
 
@@ -801,6 +812,7 @@ class ConversationStore:
         with self._lock:
             source = self._index.get(source_id)
             if (not source or source.get("type") != "user_chat" or source.get("parent_id")
+                    or source.get("workspace_scope") not in (None, workspace)
                     or source.get("accepted_turn_id") != source_turn_id):
                 raise ValueError("The original conversation turn is unavailable.")
             if source.get("status") == "continued":
@@ -840,7 +852,7 @@ class ConversationStore:
                 "id": successor_id, "type": "user_chat", "parent_id": None, "session_id": None,
                 "status": CONTINUATION_PENDING, "provider_id": provider, "title": _extract_title(seed),
                 "created_at": now, "updated_at": now, "continued_from": source_id,
-                "continuation_launch": launch,
+                "continuation_launch": launch, "workspace_scope": workspace,
             }
             previous = {**source, "status": "continued", "continued_to": successor_id,
                         "continuation_receipt": receipt, "continuation_fingerprint": fingerprint, "updated_at": now}
@@ -855,11 +867,13 @@ class ConversationStore:
         meta = self._index.get(conversation_id, {})
         launch = meta.get("continuation_launch")
         if (meta.get("type") != "user_chat" or meta.get("parent_id") or meta.get("status") != CONTINUATION_PENDING
+                or meta.get("workspace_scope") not in (None, workspace)
                 or not isinstance(launch, dict)
                 or launch.get("workspace") != workspace or not isinstance(launch.get("options"), dict)):
             return None
         source = self._index.get(meta.get("continued_from"))
         if (source is None or source.get("type") != "user_chat" or source.get("parent_id")
+                or source.get("workspace_scope") not in (None, workspace)
                 or source.get("status") != "continued" or source.get("continued_to") != conversation_id
                 or source.get("accepted_turn_id") != launch.get("source_turn_id")):
             return None
@@ -969,11 +983,11 @@ class ConversationStore:
                 current = self._index[next_id]
             return latest
 
-    def get_metadata(self, conversation_id: str) -> Dict[str, Any] | None:
+    def get_metadata(self, conversation_id: str, *, workspace: str | None = None) -> Dict[str, Any] | None:
         """Read a conversation's public metadata without opening its transcript."""
         with self._lock:
             meta = self._index.get(conversation_id)
-            if meta is not None:
+            if meta is not None and (workspace is None or meta.get("workspace_scope") in (None, workspace)):
                 return {key: value for key, value in meta.items() if key not in _PRIVATE_METADATA}
 
     def get_conversation(self, conversation_id: str) -> Dict[str, Any]:

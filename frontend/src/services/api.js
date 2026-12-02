@@ -230,9 +230,10 @@ export async function streamChat(message, conversationId, callbacks, signal, exi
     if (headerCid) onConversationId?.(headerCid)
     
     if (!response.ok) {
-      if (response.status === 409 && requestOptions.retry_receipt) {
+      if (response.status === 409) {
         const result = await response.json().catch(() => ({}))
-        if (typeof result.detail === 'string') throw new Error(result.detail)
+        if (result.detail?.code === 'conversation_workspace_conflict') throw new Error(result.detail.message)
+        if (requestOptions.retry_receipt && typeof result.detail === 'string') throw new Error(result.detail)
       }
       const error = new Error(`HTTP error! status: ${response.status}`)
       if (response.status !== 502 && response.status !== 504) throw error

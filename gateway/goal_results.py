@@ -63,7 +63,7 @@ def list_goal_results(store: "ConversationStore", task: "TaskChecklist", request
         if cid not in earlier_chats or (request.tool is not None and request.tool != ref.tool):
             continue
         if cid not in saved_chats:
-            meta = store.get_metadata(cid)
+            meta = store.get_metadata(cid, workspace=task.workspace)
             if not meta or meta.get("type") != "user_chat" or meta.get("parent_id"):
                 earlier_chats.discard(cid)
                 continue
@@ -78,7 +78,7 @@ def read_goal_result(store: "ConversationStore", task: "TaskChecklist", target: 
     cid = target.conversation_id
     if cid not in task.conversation_ids[:-1]:
         raise HistoryUnavailable("The result is unavailable in this Goal.")
-    meta = store.get_metadata(cid)
+    meta = store.get_metadata(cid, workspace=task.workspace)
     if not meta or meta.get("type") != "user_chat" or meta.get("parent_id"):
         raise HistoryUnavailable("The earlier Goal conversation is unavailable.")
     requested = GoalResultAnchor(**target.model_dump(exclude={"offset", "max_chars"}))

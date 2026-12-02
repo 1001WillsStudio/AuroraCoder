@@ -27,7 +27,7 @@ from fastapi.staticfiles import StaticFiles
 
 from pydantic import BaseModel
 
-from gateway.conversation_store import InvalidConversationId, store
+from gateway.conversation_store import ConversationWorkspaceMismatch, InvalidConversationId, store
 from gateway.provider_registry import sync_tool_env_vars
 from gateway.settings_store import configure_github_auth
 from src.backend_access import backend_auth_headers
@@ -56,6 +56,11 @@ app = FastAPI(
 @app.exception_handler(InvalidConversationId)
 async def _invalid_conversation_id(_request: Request, exc: InvalidConversationId):
     return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+
+@app.exception_handler(ConversationWorkspaceMismatch)
+async def _conversation_workspace_mismatch(_request: Request, exc: ConversationWorkspaceMismatch):
+    return JSONResponse(status_code=409, content={"detail": {"code": "conversation_workspace_conflict", "message": str(exc)}})
 
 
 @app.on_event("startup")

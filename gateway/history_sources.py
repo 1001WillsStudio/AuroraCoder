@@ -18,7 +18,7 @@ class HistoryChanged(ValueError):
 
 
 def visible_chat(store: ConversationStore, conversation_id: str, workspace: str) -> dict | None:
-    meta = store.get_metadata(conversation_id)
+    meta = store.get_metadata(conversation_id, workspace=workspace)
     task = store.tasks.get(conversation_id)
     if (meta and meta.get("type") == "user_chat" and not meta.get("parent_id")
             and (task is None or task.workspace == workspace)):

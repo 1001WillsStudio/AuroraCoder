@@ -1,11 +1,47 @@
 """The agent and authenticated desktop read the same exact saved history."""
 
+from uuid import uuid4
+
 import httpx
 from fastapi.testclient import TestClient
 
 from gateway import api, routes, streaming
 from gateway.conversation_store import ConversationStore
 from src.task_checklist import AgentTaskTools, TaskEdit, TaskResume, TaskStart
+
+
+def test_new_plain_chat_history_remembers_its_workspace_after_restart(tmp_path, monkeypatch):
+    storage = tmp_path / "conversations"
+    store = ConversationStore(storage)
+    home, other = (str(tmp_path / name) for name in ("fixture-a", "fixture-b"))
+    workspace = home
+    monkeypatch.setattr(routes, "store", store)
+    monkeypatch.setattr(routes, "task_workspace", lambda: workspace)
+    monkeypatch.setattr(api, "AUTH_PASSWORD", "")
+    client = TestClient(api.app)
+    scoped = str(uuid4())
+    source = f"/api/conversations/{scoped}"
+    messages = [{"role": "user", "content": "Verify the project marker."},
+                {"role": "assistant", "content": "The scoped synthetic marker appears in the original."}]
+    client.put(source, json={"messages": messages, "status": "completed"}).raise_for_status()
+    persisted = client.get(source).raise_for_status().json()["messages"]
+    assert store.tasks.get(scoped) is None
+    legacy = store.create_conversation()
+    store.save_messages(legacy, [{"role": "assistant", "content": "An older synthetic marker remains readable."}])
+    hits = client.get("/api/history/search", params={"q": "synthetic marker"}).raise_for_status().json()["matches"]
+    exact = next({key: hit[key] for key in ("conversation_id", "index", "anchor")}
+                 for hit in hits if hit["conversation_id"] == scoped)
+    assert client.get("/api/history/source", params=exact).status_code == 200
+
+    workspace = other
+    monkeypatch.setattr(routes, "store", ConversationStore(storage))
+    matches = client.get("/api/history/search", params={"q": "synthetic marker"}).raise_for_status().json()["matches"]
+    assert [hit["conversation_id"] for hit in matches] == [legacy]
+    assert client.get("/api/history/source", params=exact).status_code == 404
+    assert client.put(source, json={"messages": [], "status": "completed"}).status_code == 409
+    assert client.put(source, json={"messages": [], "status": "completed", "type": "subagent"}).status_code == 409
+    original = client.get(source).raise_for_status().json()
+    assert "workspace_scope" not in original and original["messages"] == persisted
 
 
 def test_history_sources_use_only_the_active_user_turn_and_exact_visible_messages(tmp_path, monkeypatch):

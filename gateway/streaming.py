@@ -506,7 +506,7 @@ def start_task_segment(task: TaskChecklist, *, fresh: bool, handoff: str = "", s
         return cid
     cid = str(uuid.uuid4()) if fresh else task.conversation_id
     if fresh:
-        store.create_conversation(conversation_id=cid, provider_id=provider)
+        store.create_conversation(conversation_id=cid, provider_id=provider, workspace=task.workspace)
     message = f"Continue task: {task.objective}" if fresh else task.objective
     prior = _fix_orphan_tool_calls(store.get_messages(cid))
     synthetic = {"role": "user", "content": message, "source": TASK_RESUME_SOURCE}
