@@ -281,6 +281,7 @@ def test_goal_recovers_after_ownership_move_but_before_worker_claim(tmp_path, mo
                                            prompt="Continue task: Verify release", provider="fixture",
                                            options={"model": "selected", "max_iterations": 8}, goal=plan)
     assert store.pending_goal_continuations(str(tmp_path)) == {goal.id: successor}
+    assert store.pending_goal_continuation(saved) == successor
     assert store.tasks.find(goal.id).conversation_id == source
     write = conversation_store._atomic_write_json
 
@@ -296,6 +297,7 @@ def test_goal_recovers_after_ownership_move_but_before_worker_claim(tmp_path, mo
     reopened = ConversationStore(tmp_path)
     transferred = reopened.tasks.find(goal.id)
     assert transferred.conversation_ids == [source, successor]
+    assert reopened.pending_goal_continuation(transferred) == successor
     assert len([event for event in transferred.activity.events if "handed_off" in event.kinds]) == 1
     assert reopened.recover_running_after_restart() == 0
     assert reopened.claim_continuation(successor, str(tmp_path / "foreign")) is None
@@ -309,6 +311,7 @@ def test_goal_recovers_after_ownership_move_but_before_worker_claim(tmp_path, mo
     assert transferred.steering_history[0].applied_to == successor
     assert reopened.tasks.find(goal.id).revision == transferred.revision
     assert reopened.claim_continuation(successor, str(tmp_path)) is None
+    assert reopened.pending_goal_continuation(reopened.tasks.find(goal.id)) is None
 
 
 @pytest.mark.asyncio

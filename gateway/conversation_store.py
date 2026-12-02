@@ -911,14 +911,24 @@ class ConversationStore:
             return task, goal
         return None
 
+    def _pending_goal_continuation_locked(self, task: "TaskChecklist") -> str | None:
+        source = self._index.get(task.conversation_id, {})
+        cid = task.conversation_id if source.get("status") == CONTINUATION_PENDING else source.get("continued_to")
+        if not isinstance(cid, str):
+            return None
+        launch = self._pending_launch(cid, task.workspace)
+        owner = self._goal_for_launch(cid, task.workspace, launch.get("goal")) if launch else None
+        return cid if owner and owner[0].id == task.id else None
+
+    def pending_goal_continuation(self, task: "TaskChecklist") -> str | None:
+        """Look up a Goal's waiting successor from its current owner and saved link."""
+        with self._lock:
+            return self._pending_goal_continuation_locked(task)
+
     def pending_goal_continuations(self, workspace: str) -> dict[str, str]:
         with self._lock:
-            pending = {}
-            for cid in self._index:
-                launch = self._pending_launch(cid, workspace)
-                if launch and (owner := self._goal_for_launch(cid, workspace, launch.get("goal"))):
-                    pending[owner[0].id] = cid
-            return pending
+            return {task.id: cid for task in self.tasks.list_for_workspace(workspace)
+                    if (cid := self._pending_goal_continuation_locked(task)) is not None}
 
     def stop_pending_continuation(self, conversation_id: str, workspace: str) -> bool:
         with self._lock:

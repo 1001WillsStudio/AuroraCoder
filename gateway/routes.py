@@ -585,7 +585,7 @@ async def cancel_conversation_stream(conversation_id: str):
                     and store.get_metadata(conversation_id) is not None)):
             raise ConversationWorkspaceMismatch("Reopen this conversation in its original workspace before cancelling.")
         store.stop_pending_continuation(conversation_id, workspace)
-        if task and (pending := store.pending_goal_continuations(workspace).get(task.id)):
+        if task and (pending := store.pending_goal_continuation(task)):
             store.stop_pending_continuation(pending, workspace)
             task = store.tasks.find(task.id)
         stream = active_streams.get(conversation_id)
@@ -910,7 +910,7 @@ def _task_for_conversation(conversation_id: str):
     if task and (task.workspace != task_workspace() or not _goal_chat(conversation_id)):
         return None
     if task and task.status == "active" and task.conversation_id not in active_streams:
-        if task.id in store.pending_goal_continuations(task.workspace):
+        if store.pending_goal_continuation(task):
             return task
         return pause_task(conversation_id, "interrupted")
     return task
@@ -931,7 +931,7 @@ def _visible_goal(goal_id: str) -> TaskChecklist | None:
 
 def _goal_snapshot(task: TaskChecklist) -> dict:
     snapshot = task.public()
-    pending = store.pending_goal_continuations(task.workspace).get(task.id) if task.status != "completed" else None
+    pending = store.pending_goal_continuation(task) if task.status != "completed" else None
     if pending:
         snapshot.update(conversation_id=pending, status="active", reason="")
     elif task.status == "active":
@@ -1082,7 +1082,7 @@ async def edit_task(conversation_id: str, edit: TaskEdit, create_only: bool = Fa
             return {"task": saved.public()}
         if saved or current:
             raise HTTPException(status_code=409, detail="This creation address belongs to another Goal or request.")
-    if current and current.id in store.pending_goal_continuations(workspace):
+    if current and current.workspace == workspace and store.pending_goal_continuation(current):
         raise HTTPException(status_code=409, detail="Pause the saved Goal run before editing.")
     _task_for_conversation(conversation_id)
     if conversation_id in active_streams:
@@ -1124,7 +1124,7 @@ async def resume_task(conversation_id: str, options: GoalResumeRequest):
     current = store.tasks.get(conversation_id)
     target = _visible_goal(options.goal_id) if options.goal_id is not None else current
     if target and target.workspace == task_workspace():
-        pending = store.pending_goal_continuations(target.workspace).get(target.id)
+        pending = store.pending_goal_continuation(target)
         if pending and conversation_id in {target.conversation_id, pending}:
             if requested_options is not None:
                 _check_goal_resume_model(requested_options, store.pending_continuation_options(pending, target.workspace))
@@ -1137,7 +1137,7 @@ async def resume_task(conversation_id: str, options: GoalResumeRequest):
     if task.status == "active":
         if requested_options is not None:
             _check_goal_resume_model(requested_options, task.options)
-        return {"conversation_id": store.pending_goal_continuations(task.workspace).get(task.id, task.conversation_id)}
+        return {"conversation_id": store.pending_goal_continuation(task) or task.conversation_id}
     if (task.status != "paused" or task.conversation_id != conversation_id
             or conversation_id in active_streams):
         raise HTTPException(status_code=409, detail="Resume a paused task from its current conversation.")
