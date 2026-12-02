@@ -9,7 +9,7 @@ import pytest
 
 from gateway import conversation_store, routes, streaming
 from gateway.api import app
-from gateway.conversation_store import CONTINUATION_PENDING, ConversationStore, GoalContinuation
+from gateway.conversation_store import CONTINUATION_PENDING, ConversationStore, ConversationWorkspaceMismatch, GoalContinuation
 from src.message_provenance import TASK_RESUME_SOURCE, TURN_INPUT_RECEIPT
 from src.task_checklist import TaskCheckpointUpdate, TaskResume, TaskStart
 
@@ -54,6 +54,21 @@ def test_publication_is_exact_and_keeps_committed_inputs_until_the_successor(tmp
     assert restarted_after_claim.recover_running_after_restart() == 1
     assert restarted_after_claim.pending_continuations(str(tmp_path)) == []
     assert restarted_after_claim.latest_continuation(origin) == successor
+
+
+@pytest.mark.asyncio
+async def test_pending_stream_refuses_a_different_workspace_even_for_a_legacy_launch(tmp_path, monkeypatch):
+    store = ConversationStore(tmp_path)
+    _, _, successor = publish_fixture(store, tmp_path)
+    with store._lock:
+        store._index[successor].pop("workspace_scope")
+        store._save_index()
+    reopened = ConversationStore(tmp_path)
+    monkeypatch.setattr(routes, "store", reopened)
+    monkeypatch.setattr(routes, "task_workspace", lambda: str(tmp_path / "foreign"))
+    with pytest.raises(ConversationWorkspaceMismatch, match="original workspace"):
+        await routes.resume_stream(successor, None)
+    assert reopened.pending_continuations(str(tmp_path)) == [successor]
 
 
 @pytest.mark.asyncio

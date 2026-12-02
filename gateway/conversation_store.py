@@ -987,8 +987,16 @@ class ConversationStore:
         """Read a conversation's public metadata without opening its transcript."""
         with self._lock:
             meta = self._index.get(conversation_id)
-            if meta is not None and (workspace is None or meta.get("workspace_scope") in (None, workspace)):
-                return {key: value for key, value in meta.items() if key not in _PRIVATE_METADATA}
+            if meta is None:
+                return None
+            if workspace is not None:
+                scope = meta.get("workspace_scope")
+                launch = meta.get("continuation_launch")
+                if scope is None and isinstance(launch, dict):
+                    scope = launch.get("workspace")
+                if scope not in (None, workspace):
+                    return None
+            return {key: value for key, value in meta.items() if key not in _PRIVATE_METADATA}
 
     def get_conversation(self, conversation_id: str) -> Dict[str, Any]:
         """Return metadata **and** messages for a single conversation."""

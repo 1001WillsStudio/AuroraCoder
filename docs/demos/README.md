@@ -23,7 +23,7 @@ The recordings use the production desktop build and gateway, a scripted worker, 
 
 An acknowledged direction can still confirm its original receipt after the accepting chat is removed while the Goal remains saved.
 
-History search keeps newly saved top-level chats in their original workspace, even when gateway instances share a persistent history directory. Opening a saved chat directly still shows its transcript. Older chats keep their existing history behavior.
+History search keeps newly saved top-level chats in their original workspace, even when gateway instances share a persistent history directory. Opening a saved chat directly still shows its transcript. Waiting continuations can be followed in the workspace where their launches were saved. Older chats keep their existing history behavior.
 
 The agent can search for literal multiline text from a report or traceback. The match stays within a single saved message, and its source link opens the original text with the saved line endings.
 

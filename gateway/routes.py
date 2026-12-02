@@ -493,6 +493,9 @@ async def resume_stream(conversation_id: str, request: Request, turn_id: uuid.UU
     """Attach to an in-progress stream (mid-stream resume)."""
     if turn_id is None:
         if (store.get_metadata(conversation_id) or {}).get("status") == CONTINUATION_PENDING:
+            if store.get_metadata(conversation_id, workspace=task_workspace()) is None:
+                raise ConversationWorkspaceMismatch("Reopen the saved continuation in its original workspace.")
+
             async def follow_pending():
                 while (store.get_metadata(conversation_id) or {}).get("status") == CONTINUATION_PENDING:
                     if await request.is_disconnected():
