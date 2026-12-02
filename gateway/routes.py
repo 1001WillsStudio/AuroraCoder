@@ -721,9 +721,15 @@ async def submit_task_steering(conversation_id: str, submission: TaskSteeringSub
     expected = str(submission.expected_run_id) if submission.expected_run_id is not None else None
     digest = hashlib.sha256(json.dumps([conversation_id, submission.message, submission.attached_files],
                                        ensure_ascii=True, separators=(",", ":")).encode()).hexdigest()
-    for saved in tasks:
+    receipt_tasks = tasks
+    retired_source_task = None
+    if submission.goal_id and expected and all(task.id != submission.goal_id for task in tasks):
+        retired_source_task = _visible_goal(submission.goal_id)
+        if retired_source_task is not None:
+            receipt_tasks = [*tasks, retired_source_task]
+    for saved in receipt_tasks:
         for entry in saved.steering_history:
-            if entry.receipt != receipt:
+            if entry.receipt != receipt or (saved is retired_source_task and entry.payload_digest is None):
                 continue
             if ((entry.payload_digest is not None and entry.payload_digest != digest)
                     or (submission.goal_id is not None and submission.goal_id != saved.id)

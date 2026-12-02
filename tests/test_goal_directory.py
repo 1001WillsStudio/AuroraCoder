@@ -243,12 +243,20 @@ def test_receipt_is_bound_to_the_submitting_run_and_survives_source_deletion(tmp
     assert len(current.steering_entries) == 1
     applied = current.steering_entries[0].model_copy(update={"applied_to": successor})
     store.tasks.save(current, conversation_ids=[source, successor], steering_entries=[applied])
-    store.delete_conversation(source)
+    routes.active_streams.pop(source)
+    assert client.delete(f"/api/conversations/{source}", headers=auth).status_code == 200
     reopened = ConversationStore(tmp_path / "conversations")
     monkeypatch.setattr(routes, "store", reopened)
+    assert reopened.tasks.list_for_conversation(source) == []
     assert client.get(path, headers=auth).json() == {**saved, "state": "applied", "applied_conversation_id": successor}
+    replay = client.post(submit, json=exact, headers=auth)
+    assert replay.status_code == 202 and replay.json() == {"receipt": receipt}
+    assert client.post(submit, json={**exact, "message": "Replacement text"}, headers=auth).status_code == 409
+    assert client.post(submit, json={**exact, "receipt": str(uuid4())}, headers=auth).status_code == 409
+    assert client.post(f"/api/conversations/{successor}/task/steering", json=exact, headers=auth).status_code == 409
     monkeypatch.setattr(routes, "task_workspace", lambda: str(tmp_path / "other"))
     assert client.get(path, headers=auth).status_code == 404
+    assert client.post(submit, json=exact, headers=auth).status_code == 409
 
 
 def test_activity_pages_stay_with_the_saved_goal_revision_and_exclude_content(tmp_path, monkeypatch):
