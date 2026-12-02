@@ -1,14 +1,19 @@
 "use strict";
 
 const { setTimeout: delay } = require("node:timers/promises");
+const { randomUUID } = require("node:crypto");
 
 const OPTIONS = {
   list: new Set(["query", "status", "limit", "cursor"]),
   status: new Set(["goal"]),
   resume: new Set(["goal", "provider", "model"]),
   wait: new Set(["goal", "timeout", "interval"]),
+  activity: new Set(["goal", "cursor", "limit"]),
+  steer: new Set(["goal", "message", "receipt", "chat", "run"]),
+  direction: new Set(["goal", "receipt"]),
 };
 const STATUSES = new Set(["active", "paused", "completed"]);
+const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const HELP = [
   "Manage Goals on a running AuroraCoder gateway.",
   "",
@@ -16,6 +21,9 @@ const HELP = [
   "aurora-coder goal status --goal GOAL_ID",
   "aurora-coder goal resume --goal GOAL_ID [--provider PROVIDER] [--model MODEL]",
   "aurora-coder goal wait --goal GOAL_ID [--timeout SECONDS] [--interval MILLISECONDS]",
+  "aurora-coder goal activity --goal GOAL_ID [--cursor TOKEN] [--limit N]",
+  "aurora-coder goal steer --goal GOAL_ID --message TEXT",
+  "aurora-coder goal direction --goal GOAL_ID --receipt RECEIPT_ID",
   "",
   "Each command accepts --gateway URL. The default is http://127.0.0.1:8081.",
   "Use AURORACODER_ACCESS_TOKEN or AURORACODER_ACCESS_PASSWORD for a protected gateway.",
@@ -38,6 +46,15 @@ function parse(command, args) {
     throw new Error("Provide the exact --goal ID.");
   }
   if (values.status && !STATUSES.has(values.status)) throw new Error("Invalid Goal status.");
+  if ((values.receipt || command === "direction") && !UUID.test(values.receipt || "")) {
+    throw new Error("Provide a valid --receipt UUID.");
+  }
+  if (command === "steer" && (!values.message?.trim() || ((values.receipt || values.chat || values.run) &&
+      !(UUID.test(values.receipt || "") && UUID.test(values.run || "") && /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,127}$/.test(values.chat || ""))))) {
+    throw new Error("Steer requires --message. To retry, also provide the original --receipt, --chat, and --run.");
+  }
+  if (values.receipt) values.receipt = values.receipt.toLowerCase();
+  if (values.run) values.run = values.run.toLowerCase();
   return values;
 }
 
@@ -113,6 +130,38 @@ async function waitForGoal(request, id, options) {
   return { exit: 3, result: { task, timed_out: true } };
 }
 
+async function readDirection(request, goal, receipt) {
+  const direction = await request(`goals/${encodeURIComponent(goal)}/directions/${encodeURIComponent(receipt)}`);
+  if (direction.goal_id !== goal || direction.receipt !== receipt) throw new Error("The gateway returned a different receipt.");
+  return direction;
+}
+
+async function steerGoal(request, options) {
+  const goal = options.goal;
+  const receipt = options.receipt || randomUUID();
+  let chat = options.chat;
+  let run = options.run;
+  if (!chat) {
+    const task = await exactGoal(request, goal);
+    if (task.status !== "active" || !UUID.test(task.active_run_id || "")) throw new Error("The Goal has no active run accepting directions.");
+    chat = task.conversation_id;
+    run = task.active_run_id;
+  }
+  const body = { goal_id: goal, expected_run_id: run, receipt, message: options.message };
+  try {
+    const accepted = await request(`conversations/${encodeURIComponent(chat)}/task/steering`, { method: "POST", body });
+    if (accepted.receipt !== receipt) throw new Error("The gateway did not acknowledge this receipt.");
+    return { goal_id: goal, receipt, accepted_conversation_id: chat, accepted_run_id: run };
+  } catch (error) {
+    if (error.status && error.status < 500) throw error;
+    if (!options.receipt) {
+      const saved = await readDirection(request, goal, receipt).catch(() => null);
+      if (saved?.accepted_conversation_id === chat && saved.accepted_run_id === run) return saved;
+    }
+    throw new Error(`Could not confirm this direction. Retry with --goal ${goal} --receipt ${receipt} --chat ${chat} --run ${run} and the same --message.`);
+  }
+}
+
 async function runGoalCli(argv, env = process.env) {
   const [command, ...args] = argv;
   if (!command || command === "--help" || command === "-h") {
@@ -133,6 +182,15 @@ async function runGoalCli(argv, env = process.env) {
     result = await request(`goals?${params}`);
   } else if (command === "wait") {
     ({ exit, result } = await waitForGoal(request, options.goal, options));
+  } else if (command === "activity") {
+    const params = new URLSearchParams();
+    if (options.limit) params.set("limit", integer(options.limit, "--limit", 1, 100));
+    if (options.cursor) params.set("cursor", options.cursor);
+    result = await request(`goals/${encodeURIComponent(options.goal)}/activity?${params}`);
+  } else if (command === "steer") {
+    result = await steerGoal(request, options);
+  } else if (command === "direction") {
+    result = await readDirection(request, options.goal, options.receipt);
   } else {
     const task = await exactGoal(request, options.goal);
     result = { task };

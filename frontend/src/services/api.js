@@ -376,6 +376,11 @@ export function readGoal(goalId, signal) {
   return goalResponse(`/goals/${encodeURIComponent(goalId)}`, { signal })
 }
 
+export function getGoalActivity(goalId, cursor, signal) {
+  const query = cursor ? `?${new URLSearchParams({ cursor })}` : ''
+  return goalResponse(`/goals/${encodeURIComponent(goalId)}/activity${query}`, { signal })
+}
+
 export function saveNewGoal(conversationId, objective, criteria) {
   return goalResponse(`/conversations/${encodeURIComponent(conversationId)}/task`, {
     method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ objective, criteria }),

@@ -80,6 +80,7 @@ class ActiveStream:
     accept_turn_inputs: bool = True
     input_message_count: int = 0
     backend_stop_token: Optional[str] = None
+    run_id: str = field(default_factory=lambda: str(uuid.uuid4()))
 
     @property
     def task_active(self) -> bool:

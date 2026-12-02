@@ -8,6 +8,7 @@ circular import works safely at import time.
 """
 
 import asyncio
+import hashlib
 import io
 import json
 import logging
@@ -40,6 +41,7 @@ except ImportError:
     ConfigManager = None
 
 from gateway.conversation_store import CONTINUATION_PENDING, store, frontend_messages_for_status, messages_for_retry, require_conversation_id
+from gateway.goal_activity import page_goal_activity
 from gateway.goal_directory import page_goals
 from gateway.history_sources import HistoryChanged, HistoryUnavailable, list_history, read_history, search_history, visible_chat
 from gateway.task_checklist import TaskChecklist, TaskConflict
@@ -637,6 +639,8 @@ async def read_history_source(
 
 class TaskSteeringSubmission(BaseModel):
     receipt: uuid.UUID
+    goal_id: str | None = Field(default=None, min_length=1, max_length=100)
+    expected_run_id: uuid.UUID | None = None
     message: str = Field(default="", max_length=262144)
     attached_files: list[str] = Field(default_factory=list, max_length=MAX_ATTACHED_FILES)
 
@@ -644,11 +648,22 @@ class TaskSteeringSubmission(BaseModel):
 @app.post("/api/conversations/{conversation_id}/task/steering", status_code=202)
 async def submit_task_steering(conversation_id: str, submission: TaskSteeringSubmission):
     conversation_id = require_conversation_id(conversation_id)
-    tasks = store.tasks.list_for_conversation(conversation_id)
+    workspace = task_workspace()
+    tasks = [task for task in store.tasks.list_for_conversation(conversation_id) if task.workspace == workspace]
     receipt = str(submission.receipt)
-    if store.has_turn_input(conversation_id, receipt) or any(
-        entry.receipt == receipt for saved in tasks for entry in saved.steering_history
-    ):
+    expected = str(submission.expected_run_id) if submission.expected_run_id is not None else None
+    digest = hashlib.sha256(json.dumps([conversation_id, submission.message, submission.attached_files],
+                                       ensure_ascii=True, separators=(",", ":")).encode()).hexdigest()
+    for saved in tasks:
+        for entry in saved.steering_history:
+            if entry.receipt != receipt:
+                continue
+            if ((entry.payload_digest is not None and entry.payload_digest != digest)
+                    or (submission.goal_id is not None and submission.goal_id != saved.id)
+                    or (expected is not None and expected != entry.accepted_run_id)):
+                raise HTTPException(status_code=409, detail={"code": "receipt_conflict"})
+            return {"receipt": receipt}
+    if submission.goal_id is None and expected is None and store.has_turn_input(conversation_id, receipt):
         return {"receipt": receipt}
     task = tasks[0] if tasks else None
     goal_owner = active_streams.get(task.conversation_id) if task and task.status == "active" else None
@@ -658,6 +673,10 @@ async def submit_task_steering(conversation_id: str, submission: TaskSteeringSub
     if (not owner or not owner.task_token or not owner.accept_turn_inputs
             or owner.finished or owner.new_conversation_id or owner.cancel_event.is_set()):
         raise HTTPException(status_code=409, detail={"code": "no_active_goal"})
+    if submission.goal_id is not None and (task is None or task.id != submission.goal_id):
+        raise HTTPException(status_code=409, detail={"code": "goal_replaced"})
+    if expected is not None and expected != owner.run_id:
+        raise HTTPException(status_code=409, detail={"code": "run_replaced"})
     files = submission.attached_files or extract_attached_files(submission.message) or []
     workspace = Path(task.workspace if task else task_workspace())
     if len(files) > MAX_ATTACHED_FILES:
@@ -671,7 +690,8 @@ async def submit_task_steering(conversation_id: str, submission: TaskSteeringSub
         raise HTTPException(status_code=422, detail="Send steering text or a workspace attachment.")
     # This handler does not yield between owner lookup and the durable receipt.
     if task:
-        store.tasks.queue_steering(task, content, receipt)
+        store.tasks.queue_steering(task, content, receipt, accepted_conversation_id=owner.conversation_id,
+                                   accepted_run_id=owner.run_id, payload_digest=digest)
     else:
         store.queue_turn_input(conversation_id, receipt, content)
     return {"receipt": receipt}
@@ -826,8 +846,12 @@ def _visible_goal(goal_id: str) -> TaskChecklist | None:
 
 def _goal_snapshot(task: TaskChecklist) -> dict:
     snapshot = task.public()
-    if task.status == "active" and task.conversation_id not in active_streams:
-        snapshot.update(status="paused", reason="interrupted")
+    if task.status == "active":
+        owner = active_streams.get(task.conversation_id)
+        if owner is None:
+            snapshot.update(status="paused", reason="interrupted")
+        elif owner.task_active:
+            snapshot["active_run_id"] = owner.run_id
     snapshot["chats"] = [{"conversation_id": cid, "title": meta.get("title") or ""}
                          for cid in task.conversation_ids if (meta := _goal_chat(cid))]
     return snapshot
@@ -866,6 +890,31 @@ async def get_goal(goal_id: _GoalId):
     if task is None:
         raise HTTPException(status_code=404, detail="Goal not found in this workspace.")
     return {"task": _goal_snapshot(task)}
+
+
+@app.get("/api/goals/{goal_id}/activity")
+async def get_goal_activity(goal_id: _GoalId, cursor: Annotated[str | None, Query(max_length=512)] = None,
+                            limit: Annotated[int, Query(ge=1, le=100)] = 20):
+    task = _visible_goal(goal_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="Goal not found in this workspace.")
+    try:
+        return page_goal_activity(task, cursor, limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.get("/api/goals/{goal_id}/directions/{receipt}")
+async def get_goal_direction(goal_id: _GoalId, receipt: uuid.UUID):
+    task = _visible_goal(goal_id)
+    if task is not None:
+        for entry in task.steering_history:
+            if entry.receipt == str(receipt):
+                return {"goal_id": task.id, "receipt": entry.receipt,
+                        "state": "applied" if entry.applied_to is not None else "queued",
+                        "accepted_conversation_id": entry.accepted_conversation_id,
+                        "accepted_run_id": entry.accepted_run_id, "applied_conversation_id": entry.applied_to}
+    raise HTTPException(status_code=404, detail="No matching Goal direction receipt in this workspace.")
 
 
 @app.get("/api/conversations/{conversation_id}/task")

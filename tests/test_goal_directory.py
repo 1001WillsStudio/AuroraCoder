@@ -6,7 +6,7 @@ from fastapi.testclient import TestClient
 
 from gateway import api, routes, streaming
 from gateway.conversation_store import ConversationStore
-from src.task_checklist import TaskEdit
+from src.task_checklist import TaskCheckpointUpdate, TaskEdit, TaskResume, TaskStart
 
 
 def fixture_gateway(tmp_path, monkeypatch):
@@ -85,3 +85,59 @@ def test_exact_goal_tracks_successor_across_reopen_and_rejects_stale_resume(tmp_
     assert client.get(f"/api/conversations/{source}/task", headers=headers, params={"goal_id": goal.id}).status_code == 404
     reloaded.delete_conversation(successor)
     assert client.get(route, headers=headers).status_code == 404
+
+
+def test_receipt_is_bound_to_the_submitting_run_and_survives_source_deletion(tmp_path, monkeypatch):
+    store, client, auth = fixture_gateway(tmp_path, monkeypatch)
+    source = store.create_conversation()
+    successor = store.create_conversation()
+    plan = TaskStart(objective="Verify the synthetic result", items=["Inspect the saved result"])
+    goal = store.tasks.start(source, plan, str(tmp_path), "Original synthetic request", TaskResume())
+    owner = streaming.ActiveStream(source, task_token="fixture-token", initial_task_progress=goal.progress)
+    routes.active_streams[source] = owner
+    submit = f"/api/conversations/{source}/task/steering"
+    receipt = str(uuid4())
+    exact = {"goal_id": goal.id, "receipt": receipt, "message": "Check the later synthetic result.", "expected_run_id": owner.run_id}
+    assert client.post(submit, json={**exact, "expected_run_id": str(uuid4())}, headers=auth).status_code == 409
+    assert client.post(submit, json=exact, headers=auth).status_code == 202
+    assert client.post(submit, json=exact, headers=auth).status_code == 202
+    assert client.post(submit, json={**exact, "message": "Another direction"}, headers=auth).status_code == 409
+    path = f"/api/goals/{goal.id}/directions/{receipt}"
+    saved = client.get(path, headers=auth).raise_for_status().json()
+    assert saved == {"goal_id": goal.id, "receipt": receipt, "state": "queued", "accepted_conversation_id": source,
+                     "accepted_run_id": owner.run_id, "applied_conversation_id": None}
+
+    current = store.tasks.find(goal.id)
+    assert len(current.steering_entries) == 1
+    applied = current.steering_entries[0].model_copy(update={"applied_to": successor})
+    store.tasks.save(current, conversation_ids=[source, successor], steering_entries=[applied])
+    store.delete_conversation(source)
+    reopened = ConversationStore(tmp_path / "conversations")
+    monkeypatch.setattr(routes, "store", reopened)
+    assert client.get(path, headers=auth).json() == {**saved, "state": "applied", "applied_conversation_id": successor}
+    monkeypatch.setattr(routes, "task_workspace", lambda: str(tmp_path / "other"))
+    assert client.get(path, headers=auth).status_code == 404
+
+
+def test_activity_pages_stay_with_the_saved_goal_revision_and_exclude_content(tmp_path, monkeypatch):
+    store, client, auth = fixture_gateway(tmp_path, monkeypatch)
+    source = store.create_conversation()
+    successor = store.create_conversation()
+    label = "Inspect fixture"
+    goal = store.tasks.edit(source, TaskEdit(objective=label, criteria=[label]), str(tmp_path))
+    queued = store.tasks.queue_steering(goal, "Private fixture direction", "receipt-one")
+    moved = store.tasks.save(queued, conversation_ids=[source, successor], status="active", steering_entries=[
+        queued.steering_entries[0].model_copy(update={"applied_to": successor}),
+    ])
+    checked = store.tasks.checkpoint(moved, TaskCheckpointUpdate(items=[{"text": label, "evidence": "Private proof A"}]))
+    url = f"/api/goals/{goal.id}/activity"
+    page = client.get(url, params={"limit": 1}, headers=auth).raise_for_status().json()
+    assert page["events"][0]["kinds"] == ["verification_changed"]
+    assert page["events"][0]["occurred_at"]
+    updated = store.tasks.checkpoint(checked, TaskCheckpointUpdate(items=[{"text": label, "evidence": "Private proof B"}]))
+    assert updated.activity.events[-1].verified_count == checked.activity.events[-1].verified_count
+    older = client.get(url, params={"cursor": page["next_cursor"]}, headers=auth).raise_for_status().json()
+    assert older["as_of_revision"] == checked.revision
+    assert [event["revision"] for event in older["events"]] == [moved.revision, queued.revision, goal.revision]
+    assert older["events"][0]["kinds"] == ["direction_applied", "handed_off", "resumed"]
+    assert "Private" not in str(older) + str(page)

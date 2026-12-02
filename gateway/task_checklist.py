@@ -15,6 +15,7 @@ from src.message_provenance import TURN_INPUT_RECEIPT
 
 from src.task_checklist import TaskCheckpointUpdate, TaskCriteriaChange, TaskEdit, TaskItem, TaskProgress, TaskResume, TaskStart
 from gateway.attached_files import strip_attached_files
+from gateway.goal_activity import GoalActivity, record_goal_activity
 from gateway.task_instruction_display import strip_task_instruction
 
 logger = logging.getLogger(__name__)
@@ -90,6 +91,9 @@ class TaskSteeringEntry(BaseModel):
     content: str
     receipt: str | None = None
     applied_to: str | None = None
+    accepted_conversation_id: str | None = None
+    accepted_run_id: str | None = None
+    payload_digest: str | None = None
 
     def as_message(self) -> dict:
         message = {"role": "user", "content": self.content}
@@ -106,6 +110,7 @@ class TaskChecklist(BaseModel):
     conversation_ids: list[str] = Field(min_length=1)
     progress: TaskProgress
     evidence_sources: dict[str, HistoryAnchor] = Field(default_factory=dict)
+    activity: GoalActivity = Field(default_factory=GoalActivity)
     status: Literal["paused", "active", "completed"] = "paused"
     reason: str = ""
     handoff: str = ""
@@ -158,7 +163,7 @@ class TaskChecklist(BaseModel):
             **self.model_dump(exclude={
                 "conversation_ids", "options", "stalled", "handoff", "steering", "started", "request", "latest_steering",
                 "terminal_jobs", "steering_entries", "criteria_initialized", "criteria_change_index", "work_observations",
-                "generation", "evidence_sources",
+                "generation", "evidence_sources", "activity",
             }),
             "conversation_id": self.conversation_id,
         }
@@ -294,8 +299,12 @@ class TaskChecklistStore:
         steering = _append_scope_excerpt(task.steering, request)
         return {"steering": steering, "latest_steering": request, "steering_entries": [*entries, entry]}
 
-    def queue_steering(self, task: TaskChecklist, content: str, receipt: str) -> TaskChecklist:
-        changes = self._append_steering(task, TaskSteeringEntry(content=content, receipt=receipt))
+    def queue_steering(self, task: TaskChecklist, content: str, receipt: str, *,
+                       accepted_conversation_id: str | None = None, accepted_run_id: str | None = None,
+                       payload_digest: str | None = None) -> TaskChecklist:
+        changes = self._append_steering(task, TaskSteeringEntry(content=content, receipt=receipt,
+                                        accepted_conversation_id=accepted_conversation_id,
+                                        accepted_run_id=accepted_run_id, payload_digest=payload_digest))
         return self.save(task, **changes) if changes else task
 
     @staticmethod
@@ -389,7 +398,8 @@ class TaskChecklistStore:
         return TaskProgress(items=[TaskItem(text=text) for text in labels])
 
     def _create(self, task: TaskChecklist) -> TaskChecklist:
-        self.write_json(self.directory / f"{task.id}.json", task.model_dump())
+        task = task.model_copy(update={"activity": record_goal_activity(None, task)})
+        self.write_json(self.directory / f"{task.id}.json", task.model_dump(mode="json"))
         self._index(task)
         return task
 
@@ -403,7 +413,8 @@ class TaskChecklistStore:
             updated.evidence_sources = {item.text: task.evidence_sources[item.text] for item in updated.progress.items
                                         if item.evidence and previous.get(item.text) == item.evidence
                                         and item.text in task.evidence_sources}
-        self.write_json(self.directory / f"{updated.id}.json", updated.model_dump())
+        updated.activity = record_goal_activity(task, updated)
+        self.write_json(self.directory / f"{updated.id}.json", updated.model_dump(mode="json"))
         self._index(updated)
         for cid in set(task.conversation_ids) - set(updated.conversation_ids):
             self._unindex(cid, task.id)

@@ -4,6 +4,7 @@ import useLanguage from '../hooks/useLanguage'
 import { listGoals, readGoal, readTask, resumeGoal, saveNewGoal } from '../services/api'
 import { newConversationId } from '../utils/uuid'
 import { TaskCard } from './TaskChecklist'
+import GoalActivity from './GoalActivity'
 
 function goalFromAddress() {
   const ids = new URLSearchParams(window.location.search).getAll('goal')
@@ -157,6 +158,7 @@ export default function GoalDirectory({ conversationId, onOpenConversation }) {
         )}</p>}
         {selected && (detail?.id === selected ? <>
           <TaskCard key={detail.id} task={detail} conversationId={conversationId} onOpenConversation={onOpenConversation} initiallyExpanded />
+          <GoalActivity key={`activity-${detail.id}`} task={detail} conversationId={conversationId} onOpenConversation={onOpenConversation} />
           <div className="goal-directory-actions">
             <a href={`/?goal=${encodeURIComponent(detail.id)}`}>{t('goal.link')}</a>
             {detail.status === 'paused' && <button type="button" disabled={busy} onClick={() => mutate(async () => {

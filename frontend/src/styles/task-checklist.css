@@ -110,6 +110,30 @@
   padding-left: 24px;
 }
 
+.goal-activity {
+  padding: 6px 0;
+}
+
+.goal-activity summary {
+  cursor: pointer;
+  color: var(--text-secondary);
+}
+
+.goal-activity-events {
+  padding-left: 22px;
+  margin: 6px 0;
+}
+
+.goal-activity-events li {
+  margin-bottom: 3px;
+}
+
+.goal-activity-events time {
+  margin-left: 8px;
+  color: var(--text-secondary);
+  font-size: 0.8em;
+}
+
 .task-checklist-history {
   max-height: 30vh;
   overflow-y: auto;
