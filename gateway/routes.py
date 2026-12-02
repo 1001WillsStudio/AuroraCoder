@@ -411,7 +411,7 @@ async def _start_chat_turn(request: Request, body: dict, t0: float, t1: float, *
                 if not stream.task_options.model_dump(exclude_none=True):
                     stream.task_options = task.options
                     body.update(task.options.model_dump(exclude_none=True))
-                stream.provider = stream.task_options.provider_id or stream.task_options.provider
+                stream.provider = stream.task_options.selected_provider
                 task = store.tasks.save(task, status="active", reason="", options=stream.task_options)
                 stream.goal_id = task.id
                 stream.initial_task_progress = task.progress
@@ -1108,13 +1108,26 @@ class GoalResumeRequest(TaskResume):
     revision: int | None = Field(default=None, ge=1, strict=True)
 
 
+def _check_goal_resume_model(requested: TaskResume, saved: TaskResume | None) -> None:
+    fields = requested.model_fields_set
+    if (saved is None or ({"provider", "provider_id"} & fields and requested.selected_provider != saved.selected_provider)
+            or ("model" in fields and requested.model != saved.model)):
+        raise HTTPException(
+            status_code=409, detail="This Goal already has a run with different model options. Pause it before changing them.",
+        )
+
+
 @app.post("/api/conversations/{conversation_id}/task/resume")
 async def resume_task(conversation_id: str, options: GoalResumeRequest):
+    settings = options.model_dump(exclude={"goal_id", "revision"}, exclude_unset=True)
+    requested_options = TaskResume(**settings) if settings else None
     current = store.tasks.get(conversation_id)
     target = _visible_goal(options.goal_id) if options.goal_id is not None else current
     if target and target.workspace == task_workspace():
         pending = store.pending_goal_continuations(target.workspace).get(target.id)
         if pending and conversation_id in {target.conversation_id, pending}:
+            if requested_options is not None:
+                _check_goal_resume_model(requested_options, store.pending_continuation_options(pending, target.workspace))
             return {"conversation_id": pending}
     if options.goal_id is not None and (target is None or current is None or current.id != target.id):
         raise HTTPException(status_code=404, detail="Goal not found in this conversation.")
@@ -1122,6 +1135,8 @@ async def resume_task(conversation_id: str, options: GoalResumeRequest):
     if not task:
         raise HTTPException(status_code=404, detail="Task not found.")
     if task.status == "active":
+        if requested_options is not None:
+            _check_goal_resume_model(requested_options, task.options)
         return {"conversation_id": store.pending_goal_continuations(task.workspace).get(task.id, task.conversation_id)}
     if (task.status != "paused" or task.conversation_id != conversation_id
             or conversation_id in active_streams):
@@ -1131,8 +1146,7 @@ async def resume_task(conversation_id: str, options: GoalResumeRequest):
     try:
         if task.workspace != task_workspace():
             raise TaskConflict("Reopen the task in its original workspace before resuming.")
-        settings = options.model_dump(exclude={"goal_id", "revision"}, exclude_unset=True)
-        selected = TaskResume(**settings) if settings else task.options
+        selected = requested_options if requested_options is not None else task.options
         if not task.started:
             progress = task.progress.model_copy(update={"blocker": ""})
             task = store.tasks.save(task, options=selected, progress=progress)

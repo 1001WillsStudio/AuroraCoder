@@ -76,6 +76,10 @@ class TaskResume(BaseModel):
     provider_id: str | None = None
     model: str | None = None
 
+    @property
+    def selected_provider(self) -> str | None:
+        return self.provider_id or self.provider
+
 
 class TaskStart(BaseModel):
     objective: TaskText

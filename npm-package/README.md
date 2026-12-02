@@ -85,6 +85,8 @@ Use `--gateway` or `AURORACODER_GATEWAY_URL` to override the default gateway `ht
 
 `pause` targets the active run or the successor waiting to start. If the Goal changes while the command is running, the gateway returns a conflict and you can inspect the new owner with `status`.
 
+To switch the model or provider of a running or queued Goal, pause the Goal first, then resume with the new selection. Repeating a matching resume while it is starting returns the same chat ID.
+
 ### Environment Variables
 
 | Variable | Required | Default |

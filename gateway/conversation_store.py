@@ -883,6 +883,15 @@ class ConversationStore:
         with self._lock:
             return [cid for cid in self._index if self._pending_launch(cid, workspace) is not None]
 
+    def pending_continuation_options(self, conversation_id: str, workspace: str) -> TaskResume | None:
+        """Read the model options that the saved successor will actually use."""
+        with self._lock:
+            launch = self._pending_launch(conversation_id, workspace)
+            if launch is None:
+                return None
+            provider = self._index[conversation_id].get("provider_id")
+            return TaskResume.model_validate({**launch["options"], "provider": provider})
+
     def _goal_for_launch(self, conversation_id: str, workspace: str,
                          plan: Any) -> tuple["TaskChecklist", GoalContinuation] | None:
         if not isinstance(plan, dict) or not isinstance(plan.get("goal_id"), str):

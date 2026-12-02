@@ -483,7 +483,7 @@ def start_task_segment(task: TaskChecklist, *, fresh: bool, handoff: str = "", s
     if task.workspace != task_workspace():
         raise TaskConflict("Reopen the task in its original workspace before resuming.")
     selected = resume_options or task.options
-    provider = selected.provider_id or selected.provider
+    provider = selected.selected_provider
     source = active_streams.get(task.conversation_id)
     manual_resume = task.status == "paused"
     if fresh and (manual_resume or (source and source.task_active)):

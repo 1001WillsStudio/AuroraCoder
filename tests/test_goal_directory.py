@@ -191,6 +191,13 @@ def test_manual_goal_resume_saves_exact_execution_before_gateway_loss(tmp_path, 
     assert [row["id"] for row in client.get("/api/goals?status=active", headers=headers).raise_for_status().json()["goals"]] == [task.id]
     assert client.post(path, headers=headers, json=settings).raise_for_status().json() == result
     assert client.post(f"/api/conversations/{child}/task/resume", headers=headers, json=settings).raise_for_status().json() == result
+    assert client.post(path, headers=headers, json={**settings, "model": "replacement"}).status_code == 409
+    assert client.post(path, headers=headers, json={**settings, "provider_id": "other"}).status_code == 409
+    alias = {**settings, "provider": settings["provider_id"]}
+    alias.pop("provider_id")
+    assert client.post(path, headers=headers, json=alias).raise_for_status().json() == result
+    assert client.post(path, headers=headers, json={"goal_id": task.id}).raise_for_status().json() == result
+    assert client.post(path, headers=headers, json={"goal_id": task.id, "model": "selected"}).raise_for_status().json() == result
     assert client.put(f"/api/conversations/{source}/task", headers=headers,
                       json={"revision": task.revision, "objective": "Overwrite the waiting task"}).status_code == 409
     if stop_waiting:
@@ -217,6 +224,12 @@ def test_manual_goal_resume_saves_exact_execution_before_gateway_loss(tmp_path, 
     saved = reopened.tasks.find(task.id)
     assert saved.options.model == "selected" and saved.conversation_ids == [source, child]
     assert reopened.claim_continuation(child, str(tmp_path)) is None
+
+    monkeypatch.setattr(routes, "store", reopened)
+    monkeypatch.setitem(routes.active_streams, child, streaming.ActiveStream(child, goal_id=task.id))
+    active_path = f"/api/conversations/{child}/task/resume"
+    assert client.post(active_path, headers=headers, json=alias).raise_for_status().json() == {"conversation_id": child}
+    assert client.post(active_path, headers=headers, json={**alias, "model": "replacement"}).status_code == 409
 
 
 def test_receipt_is_bound_to_the_submitting_run_and_survives_source_deletion(tmp_path, monkeypatch):
