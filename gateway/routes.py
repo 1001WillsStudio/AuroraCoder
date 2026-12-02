@@ -544,6 +544,9 @@ async def cancel_conversation_stream(conversation_id: str):
     async with _turn_admission_lock(conversation_id):
         store.stop_pending_continuation(conversation_id, task_workspace())
         task = store.tasks.get(conversation_id)
+        if task and task.workspace == task_workspace() and (pending := store.pending_goal_continuations(task.workspace).get(task.id)):
+            store.stop_pending_continuation(pending, task.workspace)
+            task = store.tasks.find(task.id)
         stream = active_streams.get(conversation_id)
         if task and task.status == "active" and (not stream or stream.task_active):
             pause_task(conversation_id)
@@ -827,6 +830,8 @@ def _task_for_conversation(conversation_id: str):
     if task and (task.workspace != task_workspace() or not _goal_chat(conversation_id)):
         return None
     if task and task.status == "active" and task.conversation_id not in active_streams:
+        if task.id in store.pending_goal_continuations(task.workspace):
+            return task
         return pause_task(conversation_id, "interrupted")
     return task
 
@@ -846,14 +851,20 @@ def _visible_goal(goal_id: str) -> TaskChecklist | None:
 
 def _goal_snapshot(task: TaskChecklist) -> dict:
     snapshot = task.public()
+    pending = None
     if task.status == "active":
         owner = active_streams.get(task.conversation_id)
-        if owner is None:
-            snapshot.update(status="paused", reason="interrupted")
+        if owner is None or owner.finished or owner.new_conversation_id:
+            pending = store.pending_goal_continuations(task.workspace).get(task.id)
+            if pending:
+                snapshot["conversation_id"] = pending
+            else:
+                snapshot.update(status="paused", reason="interrupted")
         elif owner.task_active:
             snapshot["active_run_id"] = owner.run_id
+    chats = [*task.conversation_ids, pending] if pending and pending not in task.conversation_ids else task.conversation_ids
     snapshot["chats"] = [{"conversation_id": cid, "title": meta.get("title") or ""}
-                         for cid in task.conversation_ids if (meta := _goal_chat(cid))]
+                         for cid in chats if (meta := _goal_chat(cid))]
     return snapshot
 
 
@@ -865,16 +876,19 @@ async def list_goals(
     cursor: Annotated[str | None, Query(max_length=512)] = None,
 ):
     workspace = task_workspace()
+    pending = store.pending_goal_continuations(workspace)
     query = q.strip().casefold()
     goals = []
     for task in store.tasks.list_for_workspace(workspace):
         meta = _goal_chat(task.conversation_id)
         if not meta:
             continue
-        display_status = "paused" if task.status == "active" and task.conversation_id not in active_streams else task.status
+        waiting = task.id in pending
+        display_status = "paused" if task.status == "active" and task.conversation_id not in active_streams and not waiting else task.status
         if (status is not None and status != display_status) or (query and query not in task.objective.casefold()):
             continue
-        goals.append({"id": task.id, "conversation_id": task.conversation_id, "objective": task.objective,
+        goals.append({"id": task.id, "conversation_id": pending.get(task.id, task.conversation_id) if waiting else task.conversation_id,
+                      "objective": task.objective,
                       "status": display_status, "updated_at": meta["updated_at"],
                       "verified_items": sum(bool(item.evidence) for item in task.progress.items),
                       "total_items": len(task.progress.items)})
@@ -974,7 +988,7 @@ async def resume_task(conversation_id: str, options: GoalResumeRequest):
     if not task:
         raise HTTPException(status_code=404, detail="Task not found.")
     if task.status == "active":
-        return {"conversation_id": task.conversation_id}
+        return {"conversation_id": store.pending_goal_continuations(task.workspace).get(task.id, task.conversation_id)}
     if (task.status != "paused" or task.conversation_id != conversation_id
             or conversation_id in active_streams):
         raise HTTPException(status_code=409, detail="Resume a paused task from its current conversation.")

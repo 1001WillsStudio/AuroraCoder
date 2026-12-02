@@ -26,7 +26,7 @@ from src.backend_access import backend_auth_headers
 from src.config import WORKSPACE_DIR, MAX_FILE_READ_SIZE, CONTINUATION_TOOL_RESULT
 from src.workspace_paths import WorkspacePathError, resolve_under_workspace
 from src.message_provenance import HANDOFF_PREFIX, TASK_RESUME_SOURCE, TURN_INPUT_RECEIPT
-from gateway.conversation_store import store, sanitize_frontend_messages, ensure_error_frontend_message
+from gateway.conversation_store import GoalContinuation, store, sanitize_frontend_messages, ensure_error_frontend_message
 from gateway.provider_registry import get_max_iterations
 from gateway.task_checklist import TaskChecklist, TaskConflict
 from gateway.task_terminal_jobs import pending_terminal_jobs
@@ -474,6 +474,19 @@ def start_task_segment(task: TaskChecklist, *, fresh: bool, handoff: str = "", s
     if task.workspace != task_workspace():
         raise TaskConflict("Reopen the task in its original workspace before resuming.")
     provider = task.options.provider_id or task.options.provider
+    source = active_streams.get(task.conversation_id)
+    if fresh and task.status == "active" and source and source.task_active:
+        plan = GoalContinuation(task.id, task.revision, handoff, stalled)
+        receipt = hashlib.sha256(f"goal:{task.id}:{task.revision}:{source.run_id}".encode()).hexdigest()
+        options = {**task.options.model_dump(exclude_none=True), "max_iterations": get_max_iterations()}
+        cid = store.publish_continuation(task.conversation_id, source_turn_id=source.turn_id, receipt=receipt,
+                                         workspace=task.workspace, prompt=f"Continue task: {task.objective}",
+                                         provider=provider, options=options, goal=plan)
+        try:
+            _register_saved_continuation(cid)
+        except (OSError, ValueError):
+            logger.exception("Could not claim the saved Goal continuation %s", cid)
+        return cid
     cid = str(uuid.uuid4()) if fresh else task.conversation_id
     if fresh:
         store.create_conversation(conversation_id=cid, provider_id=provider)
@@ -626,27 +639,42 @@ async def _start_continuation(source: ActiveStream, prompt: str, messages: list[
         logger.exception("Could not claim the saved continuation %s", new_cid)
 
 
+def _register_saved_continuation(conversation_id: str) -> bool:
+    if conversation_id in active_streams:
+        return False
+    claim = store.claim_continuation(conversation_id, task_workspace())
+    if claim is None:
+        return False
+    options, seed = claim
+    task = store.tasks.get(conversation_id) if options.get("task_state") else None
+    successor = ActiveStream(
+        conversation_id=conversation_id, provider=options.get("provider"), task_token=secrets.token_urlsafe(32),
+        initial_task_progress=task.progress if task else None,
+    )
+    body = {**options, "conversation_id": conversation_id, "message": seed[-1]["content"],
+            "task_token": successor.task_token, "accept_turn_inputs": True}
+    if task:
+        try:
+            tree = generate_workspace_tree_text(WORKSPACE)
+        except Exception:
+            logger.exception("Could not build workspace tree for task %s", task.id)
+            tree = ""
+        body.update(messages=[], workspace_tree=tree)
+    if len(seed) > 1:
+        successor.task_request = seed[-1]["content"]
+        body.update(messages=seed[:-1], message_receipt=seed[-1][TURN_INPUT_RECEIPT])
+    elif task:
+        body["message_source"] = TASK_RESUME_SOURCE
+    else:
+        body["task_state"] = {"status": "conversation_handoff"}
+    active_streams[conversation_id] = successor
+    successor.task = asyncio.create_task(_proxy_backend_stream(successor, body))
+    return True
+
+
 async def launch_saved_continuation(conversation_id: str) -> bool:
     async with _streams_lock:
-        if conversation_id in active_streams:
-            return False
-        claim = store.claim_continuation(conversation_id, task_workspace())
-        if claim is None:
-            return False
-        options, seed = claim
-        successor = ActiveStream(
-            conversation_id=conversation_id, provider=options.get("provider"), task_token=secrets.token_urlsafe(32),
-        )
-        body = {**options, "conversation_id": conversation_id, "message": seed[-1]["content"],
-                "task_token": successor.task_token, "accept_turn_inputs": True}
-        if len(seed) > 1:
-            successor.task_request = seed[-1]["content"]
-            body.update(messages=seed[:-1], message_receipt=seed[-1][TURN_INPUT_RECEIPT])
-        else:
-            body["task_state"] = {"status": "conversation_handoff"}
-        active_streams[conversation_id] = successor
-        successor.task = asyncio.create_task(_proxy_backend_stream(successor, body))
-        return True
+        return _register_saved_continuation(conversation_id)
 
 
 async def recover_saved_continuations() -> None:

@@ -5,9 +5,10 @@ from uuid import uuid4
 
 import pytest
 
-from gateway import streaming
-from gateway.conversation_store import CONTINUATION_PENDING, ConversationStore
-from src.message_provenance import TURN_INPUT_RECEIPT
+from gateway import conversation_store, streaming
+from gateway.conversation_store import CONTINUATION_PENDING, ConversationStore, GoalContinuation
+from src.message_provenance import TASK_RESUME_SOURCE, TURN_INPUT_RECEIPT
+from src.task_checklist import TaskCheckpointUpdate, TaskResume, TaskStart
 
 
 def publish_fixture(store, workspace):
@@ -85,3 +86,49 @@ def test_cancelling_waiting_successor_keeps_the_transcript_and_prevents_launch(t
     assert reopened.claim_continuation(successor, str(tmp_path)) is None
     assert reopened.latest_continuation(origin) == successor
     assert reopened.get_messages(successor)[-1][TURN_INPUT_RECEIPT] == "second-direction"
+
+
+def test_goal_recovers_after_ownership_move_but_before_worker_claim(tmp_path, monkeypatch):
+    store = ConversationStore(tmp_path)
+    source = store.create_conversation()
+    turn = str(uuid4())
+    store.update_status(source, "max_iterations_reached", accepted_turn_id=turn)
+    labels = ["Verify the fixture build", "Verify the fixture integration"]
+    goal = store.tasks.start(source, TaskStart(objective="Verify release", items=labels), str(tmp_path),
+                             "Verify the fixture release", TaskResume(provider="fixture", model="selected"))
+    checkpoint = TaskCheckpointUpdate(items=[{"text": labels[0], "evidence": "Observed exit zero"}])
+    saved = store.tasks.checkpoint(goal, checkpoint)
+    saved = store.tasks.save(saved, terminal_jobs=["persistent-fixture-handle"])
+    saved = store.tasks.queue_steering(saved, "Keep the integration check in scope.", "accepted-direction")
+    plan = GoalContinuation(saved.id, saved.revision, "Continue after the build", 0)
+    successor = store.publish_continuation(source, source_turn_id=turn, receipt="exact-goal-handoff", workspace=str(tmp_path),
+                                           prompt="Continue task: Verify release", provider="fixture",
+                                           options={"model": "selected", "max_iterations": 8}, goal=plan)
+    assert store.pending_goal_continuations(str(tmp_path)) == {goal.id: successor}
+    assert store.tasks.find(goal.id).conversation_id == source
+    write = conversation_store._atomic_write_json
+
+    def interrupt(path, value):
+        if path.name == "index.json" and value.get(successor, {}).get("status") == "running":
+            raise OSError("synthetic interrupted worker claim")
+        write(path, value)
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(conversation_store, "_atomic_write_json", interrupt)
+        with pytest.raises(OSError, match="worker claim"):
+            store.claim_continuation(successor, str(tmp_path))
+    reopened = ConversationStore(tmp_path)
+    transferred = reopened.tasks.find(goal.id)
+    assert transferred.conversation_ids == [source, successor]
+    assert len([event for event in transferred.activity.events if "handed_off" in event.kinds]) == 1
+    assert reopened.recover_running_after_restart() == 0
+    assert reopened.claim_continuation(successor, str(tmp_path / "foreign")) is None
+    options, seed = reopened.claim_continuation(successor, str(tmp_path))
+    assert options["model"] == "selected" and options["max_iterations"] == 8
+    assert options["task_state"]["progress"]["items"][0]["evidence"] == "Observed exit zero"
+    assert options["task_state"]["terminal_jobs"] == ["persistent-fixture-handle"]
+    assert seed[0]["source"] == TASK_RESUME_SOURCE
+    assert seed[1][TURN_INPUT_RECEIPT] == "accepted-direction" and len(seed) == 2
+    assert transferred.steering_history[0].applied_to == successor
+    assert reopened.tasks.find(goal.id).revision == transferred.revision
+    assert reopened.claim_continuation(successor, str(tmp_path)) is None
