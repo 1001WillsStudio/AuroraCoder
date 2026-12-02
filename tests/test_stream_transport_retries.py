@@ -41,15 +41,26 @@ def run_turn(max_iterations):
     )
 
 
-def test_capped_reasoning_rolls_an_active_goal_without_saving_an_incomplete_reply(monkeypatch):
-    limited = chunk(finish_reason="length")
+@pytest.mark.parametrize("partial", ["reasoning", "text", "arguments", "apparently_complete_arguments"])
+@pytest.mark.parametrize(("finish_reason", "expected"), [
+    ("length", "completion_budget_reached"), ("model_context_window_exceeded", "context_limit_reached"),
+])
+def test_generation_limit_rolls_an_active_goal_without_running_an_incomplete_reply(monkeypatch, partial, finish_reason, expected):
+    call = None
+    if partial in {"arguments", "apparently_complete_arguments"}:
+        arguments = '{"file":' if partial == "arguments" else '{"file":"fixture.md"}'
+        call = SimpleNamespace(index=0, id="partial-call", function=SimpleNamespace(name="write_file", arguments=arguments))
+    limited = chunk("A partial reply." if partial == "text" else "", [call] if call else None, finish_reason)
     limited.choices[0].delta.reasoning_content = "A partial model thought."
     requests = configure(monkeypatch, [iter([limited])])
+    executed = []
+    monkeypatch.setattr(main_flow, "execute_tool_calls", lambda *_args, **_kwargs: executed.append(True))
     task = AgentTaskTools("fixture", "fixture-token", {"status": "active"})
     history = [{"role": "system", "content": "Test."}, {"role": "user", "content": "Verify the fixture."}]
     events = list(main_flow.generate_chat_responses_stream_native(history, max_iterations=10, task_tools=task))
     assert len(requests) == 1
-    assert events[-1]["status"] == "completion_budget_reached"
+    assert not executed
+    assert events[-1]["status"] == expected
     assert events[-1]["messages"] == history
     assert [row["role"] for row in history] == ["system", "user"]
 

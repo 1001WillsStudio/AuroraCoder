@@ -59,6 +59,9 @@ class IncompleteModelStream(RuntimeError):
     """The provider ended a stream before producing a usable response."""
 
 
+_GENERATION_LIMIT_STATUS = {"length": "completion_budget_reached", "model_context_window_exceeded": "context_limit_reached"}
+
+
 def _validate_tool_calls(tool_calls: list[dict], finish_reason: str | None) -> None:
     if finish_reason not in {"stop", "tool_calls", "function_call"}:
         raise IncompleteModelStream("The response ended before the tool calls completed")
@@ -175,6 +178,10 @@ def generate_chat_responses_stream_native(
     model_name = opencode_go.chat_model(base_url, model_name)
     extra_headers = opencode_go.chat_headers(base_url, conversation_id)
     extra_body = config.get("extra_body")
+    if opencode_go.supports_reasoning_effort(base_url, model_name):
+        effort = provider_manager.get_model_reasoning_effort(provider_id, model_name)
+        if effort is not None:
+            extra_body = {**(extra_body or {}), "reasoning_effort": effort}
 
     # Context window & max output — use the real per-model limits captured
     # from the provider's /models endpoint (stored in settings.provider_models
@@ -393,7 +400,8 @@ def generate_chat_responses_stream_native(
                 return
             if finish_reason is None and (current_content.strip() or current_reasoning.strip() or current_tool_calls):
                 raise IncompleteModelStream("The model stream ended without a finish reason")
-            if current_tool_calls:
+            goal_limit = _GENERATION_LIMIT_STATUS.get(finish_reason) if task_tools and task_tools.active else None
+            if current_tool_calls and not goal_limit:
                 _validate_tool_calls(current_tool_calls, finish_reason)
 
             # Log timing for this API call
@@ -428,6 +436,11 @@ def generate_chat_responses_stream_native(
                     _main_logger.debug("Could not close the model response stream")
 
         streaming_errors = 0
+        if goal_limit:
+            # A capped response can contain partial arguments or text. Only
+            # completed messages belong in the successor's saved history.
+            yield {"messages": messages, "status": goal_limit, "provider": provider_id}
+            return
 
         if current_usage:
             total_tokens = current_usage.get("total_tokens", 0)
@@ -438,9 +451,6 @@ def generate_chat_responses_stream_native(
         # remaining task budget sending the same ineffective request.
         if not current_tool_calls:
             if not current_content.strip():
-                if finish_reason == "length" and task_tools and task_tools.active:
-                    yield {"messages": messages, "status": "completion_budget_reached", "provider": provider_id}
-                    return
                 if retrying_empty_reply or iteration_count >= max_iterations:
                     raise RuntimeError("The model provider returned no answer or tool call.")
                 retrying_empty_reply = True

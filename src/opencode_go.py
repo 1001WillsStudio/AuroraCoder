@@ -15,6 +15,8 @@ _MODEL_REPLACEMENTS = {
     "glm-5.2": "glm-5.3",
     "grok-4.5": "grok-4.7",
 }
+_REASONING_MODELS = {"glm-5.3", "glm-5.3-flash"}
+REASONING_EFFORTS = {"low", "high", "max"}
 
 
 def is_go_url(base_url: str) -> bool:
@@ -27,6 +29,10 @@ def chat_base_url(base_url: str) -> str:
 
 def chat_model(base_url: str, model: str) -> str:
     return _MODEL_REPLACEMENTS.get(model, model) if is_go_url(base_url) else model
+
+
+def supports_reasoning_effort(base_url: str, model: str) -> bool:
+    return is_go_url(base_url) and model in _REASONING_MODELS
 
 
 def chat_headers(base_url: str, session_id: str | None = None) -> dict[str, str]:

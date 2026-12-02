@@ -456,6 +456,8 @@ AuroraCoder gives the LLM **13 built-in tools** via native OpenAI function calli
 
 Set via `DEFAULT_PROVIDER` in `config.py` or select from the frontend.
 
+To set the reasoning effort for GLM‑5.3 or GLM‑5.3 Flash on OpenCode Go, add `"reasoning_effort": "low"` to that model's entry under `provider_models.opencode` in `settings.json`. Supported values are `low`, `high`, and `max`. Omitting the field uses the provider default. [GLM API reference](https://docs.z.ai/api-reference/llm/chat-completion#body-reasoning-effort)
+
 ### Key Tuning Parameters
 
 ```python

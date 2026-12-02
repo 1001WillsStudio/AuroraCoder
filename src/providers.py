@@ -354,6 +354,15 @@ class ProviderManager:
         resolved["model"] = _resolve_model(provider_id, default.get("model", ""))
         return resolved
 
+    def _saved_model_settings(self, provider_id: str, model: str) -> dict:
+        try:
+            for entry in _load_settings().get("provider_models", {}).get(provider_id, []):
+                if isinstance(entry, dict) and entry.get("id") == model:
+                    return entry
+        except (AttributeError, TypeError):
+            pass
+        return {}
+
     def get_model_limits(self, provider_id: str, model: str) -> tuple:
         """Return ``(context_length, max_completion_tokens)`` for *model* as
         captured from the provider's ``/models`` endpoint when the user enabled
@@ -363,15 +372,12 @@ class ProviderManager:
         caller falls back to a configured default instead of a guess.  Never
         raises.
         """
-        try:
-            pm = _load_settings().get("provider_models", {}).get(provider_id, [])
-            for m in pm:
-                mid = m["id"] if isinstance(m, dict) else m
-                if mid == model and isinstance(m, dict):
-                    return (m.get("context_length"), m.get("max_completion_tokens"))
-        except Exception:
-            pass
-        return (None, None)
+        settings = self._saved_model_settings(provider_id, model)
+        return settings.get("context_length"), settings.get("max_completion_tokens")
+
+    def get_model_reasoning_effort(self, provider_id: str, model: str) -> str | None:
+        effort = self._saved_model_settings(provider_id, model).get("reasoning_effort")
+        return effort if isinstance(effort, str) and effort in opencode_go.REASONING_EFFORTS else None
 
 
 # Global singleton

@@ -5,6 +5,7 @@ import json
 import httpx
 from fastapi.testclient import TestClient
 from openai import OpenAI
+import pytest
 
 from gateway import settings_store
 from gateway.api import app
@@ -71,8 +72,15 @@ def test_discover_go_chat_models_and_nested_limits(monkeypatch):
     }
 
 
-def test_chat_sends_stable_session_and_current_model(monkeypatch):
+@pytest.mark.parametrize(("effort", "expected"), [(None, None), ("low", "low"), ("high", "high"),
+                                                  ("max", "max"), ("medium", None), ({"value": "low"}, None)])
+def test_chat_sends_stable_session_and_current_model(tmp_path, monkeypatch, effort, expected):
     requests = []
+    config_path = tmp_path / "settings.json"
+    config_path.write_text(json.dumps({"provider_models": {"opencode": [
+        "older-model", {"id": "glm-5.3", "reasoning_effort": effort, "max_completion_tokens": 8192},
+    ]}}), encoding="utf-8")
+    monkeypatch.setattr(providers, "SETTINGS_PATH", config_path)
 
     def stream(request):
         requests.append(request)
@@ -117,4 +125,16 @@ def test_chat_sends_stable_session_and_current_model(monkeypatch):
         assert str(request.url) == f"{opencode_go.BASE_URL}/chat/completions"
         assert request.headers["User-Agent"] == "AuroraCoder"
         assert request.headers["Authorization"] == "Bearer fixture-secret"
-        assert json.loads(request.content)["model"] == "glm-5.3"
+        payload = json.loads(request.content)
+        assert payload["model"] == "glm-5.3" and payload["max_tokens"] == 8192
+        if expected is None:
+            assert "reasoning_effort" not in payload
+        else:
+            assert payload["reasoning_effort"] == expected
+
+
+def test_reasoning_effort_support_is_scoped_to_open_code_go_glm():
+    assert opencode_go.supports_reasoning_effort(LEGACY_BASE_URL, "glm-5.3")
+    assert opencode_go.supports_reasoning_effort(opencode_go.BASE_URL, "glm-5.3-flash")
+    assert not opencode_go.supports_reasoning_effort(opencode_go.BASE_URL, "kimi-k3")
+    assert not opencode_go.supports_reasoning_effort("https://example.invalid/v1", "glm-5.3")

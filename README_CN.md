@@ -432,6 +432,8 @@ AuroraCoder 通过原生 OpenAI 函数调用给了 LLM **13 件兵器**：
 
 在 `config.py` 里设 `DEFAULT_PROVIDER`，或者直接在前端设置面板里切。
 
+在 OpenCode Go 上使用 GLM‑5.3 或 GLM‑5.3 Flash 时，可以在 `settings.json` 的 `provider_models.opencode` 对应模型条目中加入 `"reasoning_effort": "low"`。可选值为 `low`、`high`、`max`。省略该字段时使用提供商的默认值。 [GLM API 参考](https://docs.z.ai/api-reference/llm/chat-completion#body-reasoning-effort)
+
 ### 关键参数
 
 ```python
