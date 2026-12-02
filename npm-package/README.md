@@ -61,6 +61,19 @@ aurora-coder --port 9000 --backend-port 9001
 aurora-coder --help
 ```
 
+### Manage Goals from the terminal
+
+These commands use an existing AuroraCoder gateway, including one running in Docker.
+
+```bash
+aurora-coder goal list --query "release" --status paused
+aurora-coder goal status --goal GOAL_ID
+aurora-coder goal resume --goal GOAL_ID --provider opencode --model glm-5.3
+aurora-coder goal wait --goal GOAL_ID --timeout 900
+```
+
+Use `--gateway` or `AURORACODER_GATEWAY_URL` to override the default gateway `http://127.0.0.1:8081`. Set `AURORACODER_ACCESS_TOKEN` or `AURORACODER_ACCESS_PASSWORD` in the local environment for an authenticated gateway. Commands return JSON. `wait` follows the same Goal as its owning conversation changes and returns `0` on completion, `2` on pause, or `3` on timeout. Pass the `next_cursor` from `list` with the same filters to get the next page.
+
 ### Environment Variables
 
 | Variable | Required | Default |
