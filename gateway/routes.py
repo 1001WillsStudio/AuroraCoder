@@ -47,7 +47,7 @@ from gateway.goal_activity import page_goal_activity
 from gateway.goal_directory import page_goals
 from gateway.goal_results import list_goal_results, read_goal_result
 from gateway.history_sources import HistoryChanged, HistoryUnavailable, list_history, read_history, search_history, visible_chat
-from gateway.task_checklist import TaskChecklist, TaskConflict
+from gateway.task_checklist import TaskChecklist, TaskConflict, labelled_acceptance
 from src.task_checklist import TaskCheckpointUpdate, TaskEdit, TaskReopen, TaskRequestSlice, TaskResume, TaskStart
 from src.goal_result import GoalResultList, GoalResultRead
 from gateway.settings_store import (
@@ -273,6 +273,7 @@ def _reject_waiting_successor(metadata: dict) -> None:
 async def _start_chat_turn(request: Request, body: dict, t0: float, t1: float, *, turn_id: str | None,
                            after_current_turn: bool = False):
     conversation_id = body["conversation_id"]
+    body.pop("require_goal_start", None)
     cid_tag = conversation_id[:8]
     metadata = store.get_metadata(conversation_id) or {}
     if metadata.get("status") == CONTINUATION_PENDING:
@@ -395,6 +396,13 @@ async def _start_chat_turn(request: Request, body: dict, t0: float, t1: float, *
         task = _task_for_conversation(conversation_id)
         body["task_token"] = stream.task_token
         body["accept_turn_inputs"] = True
+        if task is None or (task.status == "completed" and task.conversation_id == conversation_id and not retry):
+            try:
+                if labelled_acceptance(user_message):
+                    body["require_goal_start"] = True
+            except TaskConflict:
+                # Let the model explain an incomplete or ambiguous list.
+                pass
         if task:
             if (retry and task.conversation_id == conversation_id and task.status == "paused"
                     and task.reason in {"error", "interrupted"} and task.workspace == task_workspace()):

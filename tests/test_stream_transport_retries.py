@@ -17,12 +17,14 @@ def fail_after(chunk_to_yield, exc):
     raise exc
 
 
-def configure(monkeypatch, responses):
+def configure(monkeypatch, responses, *, request_tools=None):
     requests = []
     streams = iter(responses)
 
     def create(**kwargs):
         requests.append(list(kwargs["messages"]))
+        if request_tools is not None:
+            request_tools.append({schema["function"]["name"] for schema in kwargs.get("tools", [])})
         return next(streams)
 
     client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
@@ -63,6 +65,51 @@ def test_generation_limit_rolls_an_active_goal_without_running_an_incomplete_rep
     assert events[-1]["status"] == expected
     assert events[-1]["messages"] == history
     assert [row["role"] for row in history] == ["system", "user"]
+
+
+def test_explicit_goal_blocks_work_even_in_the_same_batch_as_start(monkeypatch):
+    def call(index, identifier, name):
+        return SimpleNamespace(index=index, id=identifier, function=SimpleNamespace(name=name, arguments="{}"))
+
+    schemas = []
+    configure(monkeypatch, [
+        iter([chunk(tool_calls=[call(0, "early", "search_conversations")])]),
+        iter([chunk(tool_calls=[call(0, "start", "start_task"), call(1, "same", "search_conversations")])]),
+        iter([chunk(tool_calls=[call(0, "after", "search_conversations")])]),
+        iter([chunk("Finished")]),
+    ], request_tools=schemas)
+    monkeypatch.setattr(main_flow, "get_tool_definitions", lambda: [])
+    task = AgentTaskTools("fixture", "token", None, accept_turn_inputs=True, require_goal_start=True)
+    monkeypatch.setattr(task, "take_turn_inputs", lambda *_args, **_kwargs: False)
+    executed = []
+
+    def handle(name, _arguments):
+        executed.append(name)
+        if name == "start_task":
+            task.state = {"status": "active"}
+        return "Fixture operation completed."
+
+    monkeypatch.setattr(task, "call", handle)
+    history = [{"role": "system", "content": "Test."}, {"role": "user", "content": "Verify the fixture."}]
+    final = list(main_flow.generate_chat_responses_stream_native(history, max_iterations=8, task_tools=task))[-1]
+    assert schemas[:2] == [{"start_task"}, {"start_task"}]
+    assert "search_conversations" in schemas[2]
+    assert executed == ["start_task", "search_conversations"]
+    assert final["status"] == "completed"
+    skipped = {row["tool_call_id"] for row in final["messages"] if row["role"] == "tool" and "not available" in row["content"]}
+    assert skipped == {"early", "same"}
+
+
+def test_explicit_goal_start_retries_are_bounded_without_recording_unaccepted_answers(monkeypatch):
+    responses = [iter([chunk("The fixture is finished.")]) for _ in range(3)]
+    requests = configure(monkeypatch, responses)
+    monkeypatch.setattr(main_flow, "get_tool_definitions", lambda: [])
+    task = AgentTaskTools("fixture", "token", None, accept_turn_inputs=True, require_goal_start=True)
+    history = [{"role": "system", "content": "Test."}, {"role": "user", "content": "Verify the fixture."}]
+    final = list(main_flow.generate_chat_responses_stream_native(history, max_iterations=10, task_tools=task))[-1]
+    assert len(requests) == 3
+    assert final["status"] == "error" and "did not save the requested Goal" in final["error"]
+    assert [row["role"] for row in final["messages"]] == ["system", "user"]
 
 
 def test_retry_keeps_iteration_and_does_not_reexecute_finished_tool(monkeypatch):

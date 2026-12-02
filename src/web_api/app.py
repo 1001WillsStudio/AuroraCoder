@@ -71,6 +71,7 @@ class ChatRequest(BaseModel):
     task_state: Optional[dict] = Field(None)
     task_token: Optional[str] = Field(None)
     accept_turn_inputs: bool = Field(False)
+    require_goal_start: bool = Field(False)
     compact_delta_history: bool = Field(False)
     stream_stop_token: str | None = None
 
@@ -209,6 +210,7 @@ async def stream_chat_response(
     task_state: Optional[dict] = None,
     task_token: Optional[str] = None,
     accept_turn_inputs: bool = False,
+    require_goal_start: bool = False,
     compact_delta_history: bool = False,
     stream_stop_token: str | None = None,
 ) -> AsyncGenerator[str, None]:
@@ -237,6 +239,7 @@ async def stream_chat_response(
 
                     task_options["task_tools"] = AgentTaskTools(
                         conversation_id, task_token, task_state, accept_turn_inputs=accept_turn_inputs,
+                        require_goal_start=require_goal_start,
                     )
                 for response in generate_chat_responses_stream_native(
                     messages=messages, max_iterations=max_iterations,
@@ -435,6 +438,7 @@ async def chat(chat_request: ChatRequest, request: Request):
         task_options = {
             "task_state": chat_request.task_state, "task_token": chat_request.task_token,
             "accept_turn_inputs": chat_request.accept_turn_inputs,
+            "require_goal_start": chat_request.require_goal_start,
         }
     return StreamingResponse(
         stream_chat_response(messages, conversation_id, request, provider=provider,

@@ -180,15 +180,17 @@ def _gateway_error(response: httpx.Response) -> str:
 class AgentTaskTools:
     """Expose the task tools for the current turn and refresh state after each saved call."""
 
-    def __init__(self, conversation_id: str, token: str, state: dict | None, *, accept_turn_inputs: bool = False):
+    def __init__(self, conversation_id: str, token: str, state: dict | None, *, accept_turn_inputs: bool = False,
+                 require_goal_start: bool = False):
         self.conversation_id = conversation_id
         self.token = token
         self.state = state
         self.accept_turn_inputs = accept_turn_inputs
+        self.require_goal_start = require_goal_start and accept_turn_inputs
 
     def take_turn_inputs(self, messages: list[dict], *, finishing: bool = False) -> bool:
         """Insert admitted user input at a completed model/tool exchange."""
-        if not self.accept_turn_inputs:
+        if not self.accept_turn_inputs or self.needs_goal_start:
             return False
         base = os.environ.get("GATEWAY_URL", "http://localhost:8081")
         url = f"{base}/internal/turn-inputs/{self.conversation_id}"
@@ -211,7 +213,13 @@ class AgentTaskTools:
     def active(self) -> bool:
         return self.state is not None and self.state["status"] == "active"
 
+    @property
+    def needs_goal_start(self) -> bool:
+        return self.require_goal_start and not self.active
+
     def schemas(self) -> list[dict]:
+        if self.needs_goal_start:
+            return [START_SCHEMA]
         tools = list(HISTORY_SCHEMAS) if self.accept_turn_inputs else []
         if self.state is None or self.state.get("can_start_new_task"):
             return [START_SCHEMA, *tools]
@@ -225,6 +233,9 @@ class AgentTaskTools:
         return tools
 
     def prompt(self) -> str:
+        if self.needs_goal_start:
+            return ("Start the explicitly requested Goal now with start_task. Copy the user's labelled acceptance "
+                    "criteria in their original wording and order. Save this Goal before any work or evidence collection.")
         if self.state is None:
             return (
                 "When the user requests an implementation or verification and supplies a labelled acceptance list, "
@@ -281,6 +292,8 @@ class AgentTaskTools:
         return instruction + "\n\n" + json.dumps(self.state, ensure_ascii=False)
 
     def call(self, name: str, arguments: dict) -> str:
+        if self.needs_goal_start and name != START_TASK:
+            return "Save the user's explicit Goal with start_task before using other tools."
         url = os.environ.get("GATEWAY_URL", "http://localhost:8081")
         if name in HISTORY_REQUESTS or name in GOAL_RESULT_REQUESTS:
             result_lookup = name in GOAL_RESULT_REQUESTS
@@ -324,6 +337,8 @@ class AgentTaskTools:
                 output += f"\n\nRead from offset {result['next_offset']} to continue."
             return output
         self.state = result["task_state"]
+        if name == START_TASK:
+            self.require_goal_start = False
         return {
             START_TASK: "Task and checklist saved. Proceed with the first item.",
             RESUME_TASK: "Task resumed. Proceed with the first unverified item.",

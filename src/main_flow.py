@@ -42,7 +42,7 @@ from .code_tools.code_interpreter_panel import CodeInterpreterPanel
 from .code_tools.tool_store_panel import ToolStorePanel
 from .code_tools.memory_panel import MemoryPanel
 from .core_tools import memory_client
-from .task_checklist import AgentTaskTools
+from .task_checklist import AgentTaskTools, START_TASK
 from .provider_context_errors import is_context_limit_error
 
 # ── Register all Living Tool State panels ──────────────────────────
@@ -60,6 +60,7 @@ class IncompleteModelStream(RuntimeError):
 
 
 _GENERATION_LIMIT_STATUS = {"length": "completion_budget_reached", "model_context_window_exceeded": "context_limit_reached"}
+_MAX_GOAL_START_ATTEMPTS = 3
 
 
 def _validate_tool_calls(tool_calls: list[dict], finish_reason: str | None) -> None:
@@ -254,6 +255,9 @@ def generate_chat_responses_stream_native(
     while iteration_count < max_iterations:
         if stopped():
             return
+        starting_goal = task_tools is not None and tools_override is None and task_tools.needs_goal_start
+        if starting_goal and iteration_count >= _MAX_GOAL_START_ATTEMPTS:
+            break
         iteration_count += 1
         
         # Filter continuation tool out of the default tool set until context
@@ -265,7 +269,8 @@ def generate_chat_responses_stream_native(
         
         api_messages = messages_for_provider(messages)
         if task_tools and tools_override is None:
-            tools_for_iteration = [*tools_for_iteration, *task_tools.schemas()]
+            task_schemas = task_tools.schemas()
+            tools_for_iteration = task_schemas if starting_goal else [*tools_for_iteration, *task_schemas]
             system = api_messages[0]
             task_context = task_tools.prompt()
             api_messages = [{**system, "content": f"{system['content']}\n\n{task_context}"}, *api_messages[1:]]
@@ -450,6 +455,8 @@ def generate_chat_responses_stream_native(
         # A single empty completion is retryable. Never spend the agent's
         # remaining task budget sending the same ineffective request.
         if not current_tool_calls:
+            if starting_goal:
+                continue
             if not current_content.strip():
                 if retrying_empty_reply or iteration_count >= max_iterations:
                     raise RuntimeError("The model provider returned no answer or tool call.")
@@ -485,7 +492,8 @@ def generate_chat_responses_stream_native(
         # Delegate to the tool execution engine
         if stopped():
             return
-        tool_options = {} if restricted_tool_names is None else {"allowed_tools": restricted_tool_names}
+        allowed_tools = {START_TASK} if starting_goal else restricted_tool_names
+        tool_options = {} if allowed_tools is None else {"allowed_tools": allowed_tools}
         if stop_requested is not None:
             tool_options["stop_requested"] = stop_requested
         if task_tools and tools_override is None:
@@ -539,7 +547,12 @@ def generate_chat_responses_stream_native(
             "provider": provider_id
         }
     
-    # Max iterations reached — yield special status so UI can show Continue button
+    if task_tools and tools_override is None and task_tools.needs_goal_start:
+        yield {"messages": messages, "status": "error", "provider": provider_id,
+               "error": "The model did not save the requested Goal. Retry the original message."}
+        return
+
+    # Max iterations reached — the desktop can offer Continue.
     yield {
         "messages": messages,
         "status": "max_iterations_reached",

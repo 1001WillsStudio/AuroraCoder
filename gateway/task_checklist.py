@@ -81,7 +81,7 @@ class TaskConflict(ValueError):
     pass
 
 
-def _labelled_acceptance(request: str) -> list[str] | None:
+def labelled_acceptance(request: str) -> list[str] | None:
     try:
         return explicit_acceptance(strip_attached_files(strip_task_instruction(request)))
     except ValueError as exc:
@@ -281,7 +281,7 @@ class TaskChecklistStore:
         existing = self.get(conversation_id)
         if existing and (existing.status != "completed" or existing.conversation_id != conversation_id):
             raise TaskConflict("A saved task already exists in this conversation.")
-        explicit = _labelled_acceptance(request)
+        explicit = labelled_acceptance(request)
         if explicit is not None and plan.criteria and plan.criteria != explicit:
             raise TaskConflict("Use the complete labelled acceptance list in its original order and wording.")
         if explicit is None and any(criterion not in request for criterion in plan.criteria):
@@ -347,7 +347,7 @@ class TaskChecklistStore:
                     or not re.search(subject, removal.criterion, re.I)
                     or not any(_directly_waives(clause, subject) for clause in clauses)):
                 raise TaskConflict("Quote the explicit withdrawal of each removed user criterion.")
-        labelled = _labelled_acceptance(source) if change.replace else None
+        labelled = labelled_acceptance(source) if change.replace else None
         if labelled is not None and labelled != change.add:
             raise TaskConflict("Use the complete replacement acceptance list in its original order and wording.")
         if any(label not in change.quote or label not in instructions for label in change.add):
