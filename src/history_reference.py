@@ -15,11 +15,14 @@ class HistorySearch(BaseModel):
     limit: int = Field(default=8, ge=1, le=24, strict=True)
 
 
-class HistoryReference(BaseModel):
+class HistoryAnchor(BaseModel):
     model_config = ConfigDict(extra="forbid")
     conversation_id: str = Field(min_length=1, max_length=128)
     index: int = Field(ge=0, strict=True)
     anchor: str = Field(pattern=r"^msg1:[a-f0-9]{32}$")
+
+
+class HistoryReference(HistoryAnchor):
     offset: int = Field(default=0, ge=0, strict=True)
     max_chars: int = Field(default=1800, ge=1, le=3000, strict=True)
 

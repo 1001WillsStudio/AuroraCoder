@@ -4,7 +4,7 @@ from fastapi.testclient import TestClient
 
 from gateway import api, routes, streaming
 from gateway.conversation_store import ConversationStore
-from src.task_checklist import AgentTaskTools, TaskEdit
+from src.task_checklist import AgentTaskTools, TaskEdit, TaskResume, TaskStart
 
 
 def test_history_sources_use_only_the_active_user_turn_and_exact_visible_messages(tmp_path, monkeypatch):
@@ -51,6 +51,23 @@ def test_history_sources_use_only_the_active_user_turn_and_exact_visible_message
     headers = {"Authorization": "Bearer " + token_response["token"]}
     public = client.get("/api/history/source", params=earlier_ref, headers=headers).raise_for_status().json()
     assert public == read[0]
+
+    label = "Verify the saved fixture result"
+    goal = store.tasks.start(current, TaskStart(objective=label, items=[label]), str(tmp_path), label, TaskResume())
+    streams[current].initial_task_progress = goal.progress
+    checkpoint = f"/internal/task-checkpoint/{current}"
+    proof = {"items": [{"text": label, "evidence": "The original result includes the agreed marker."}],
+             "evidence_sources": {label: earlier_ref}}
+    wrong = {**proof, "evidence_sources": {label: {**earlier_ref, "anchor": "msg1:" + "a" * 32}}}
+    assert client.post(checkpoint, json=wrong, headers=token).status_code == 409
+    assert store.tasks.find(goal.id).evidence_sources == {}
+    verified = client.post(checkpoint, json=proof, headers=token).raise_for_status().json()
+    assert verified["task_state"]["evidence_sources"] == {label: earlier_ref}
+    successor = store.create_conversation()
+    store.tasks.save(store.tasks.find(goal.id), conversation_ids=[current, successor])
+    saved = client.get(f"/api/goals/{goal.id}", headers=headers).raise_for_status().json()["task"]
+    assert saved["conversation_id"] == successor and saved["evidence_sources"] == {label: earlier_ref}
+
     store.save_messages(earlier, [{"role": "assistant", "content": "The exact message has moved."}])
     assert client.post(batch, json=payload, headers=token).status_code == 409
     streams[current].cancel_event.set()

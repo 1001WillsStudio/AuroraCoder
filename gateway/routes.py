@@ -789,6 +789,12 @@ async def save_task_checkpoint(conversation_id: str, progress: TaskCheckpointUpd
     if (not stream.task_active or not task or task.conversation_id != conversation_id
             or task.status != "active"):
         raise HTTPException(status_code=409, detail="This task stream is no longer active.")
+    if progress.evidence_sources:
+        workspace = _history_workspace(conversation_id, request)
+        transcripts = {}
+        for anchor in progress.evidence_sources.values():
+            source = HistoryReference(**anchor.model_dump(), max_chars=1)
+            _history_lookup(read_history, store, conversation_id, workspace, source, transcripts)
     try:
         task = store.tasks.checkpoint(task, progress)
     except TaskConflict as exc:

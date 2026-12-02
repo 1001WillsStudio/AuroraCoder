@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 import httpx
 from pydantic import BaseModel, Field, StringConstraints
 
-from src.history_reference import HISTORY_REQUESTS, HISTORY_SCHEMAS
+from src.history_reference import HISTORY_REQUESTS, HISTORY_SCHEMAS, HistoryAnchor
 
 TaskText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=3000)]
 ItemText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
@@ -48,6 +48,10 @@ class TaskCriteriaChange(BaseModel):
 class TaskCheckpointUpdate(BaseModel):
     items: list[TaskItem] = Field(
         default_factory=list, max_length=20, description="Checklist entries to add or update."
+    )
+    evidence_sources: dict[ItemText, HistoryAnchor] = Field(
+        default_factory=dict, max_length=20,
+        description="For evidence from a prior chat, map the exact item text to its conversation_id, index and anchor from a history read.",
     )
     checkpoint: Note | None = None
     blocker: Note | None = None

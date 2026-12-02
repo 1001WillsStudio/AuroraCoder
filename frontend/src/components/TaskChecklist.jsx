@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Check, ChevronDown, ChevronRight, Circle } from 'lucide-react'
 import useLanguage from '../hooks/useLanguage'
 import { readTask } from '../services/api'
+import { historySourcePath } from '../utils/historySource'
 import '../styles/task-checklist.css'
 
 export default function TaskChecklist({ conversationId, isStreaming, onOpenConversation }) {
@@ -76,15 +77,17 @@ export function TaskCard({ task, conversationId, onOpenConversation, initiallyEx
       {expanded && (
         <div className="task-checklist-details">
           <ul>
-            {items.map(item => (
-              <li key={item.text}>
+            {items.map(item => {
+              const source = historySourcePath(task.evidence_sources?.[item.text])
+              return <li key={item.text}>
                 {item.evidence ? <Check className="task-checklist-check" size={16} /> : <Circle size={13} />}
                 <div>
                   <div>{item.text}</div>
                   {item.evidence && <small>{item.evidence}</small>}
+                  {source && <a href={source} target="_blank" rel="noreferrer">{t('history.openSource')}</a>}
                 </div>
               </li>
-            ))}
+            })}
           </ul>
           {task.status !== 'completed' && task.progress.checkpoint && <p>{task.progress.checkpoint}</p>}
           {task.progress.blocker && <p className="task-checklist-notice">{task.progress.blocker}</p>}
