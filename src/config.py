@@ -118,6 +118,7 @@ SUBAGENT_MAX_ITERATIONS = MAX_ITERATIONS  # Same cap as the parent agent
 # values live in MODEL_PROVIDERS[provider]["context_window"])
 CONTEXT_WINDOW_TOKENS = 128_000
 CONTEXT_WARN_THRESHOLD = 0.80
+GOAL_CHECKPOINT_THRESHOLD = 0.60
 
 # One-liner notice (injected once when tool first appears)
 _CONTINUATION_NOTICE_MARKER = "[CONTEXT CONTINUATION TOOL AVAILABLE]"
@@ -125,6 +126,11 @@ CONTINUATION_TOOL_RESULT = "Continuing in a new chat with fresh context."
 CONTINUATION_NOTICE = (
     "⚠️ `continue_as_new_chat` is now available in your tool list — "
     "you are at ~80% context."
+)
+GOAL_CHECKPOINT_NOTICE = (
+    "The Goal is nearing its context handoff. Call update_task_checklist now with the latest observed results, "
+    "the work already done, and the next concrete step. Leave unverified criteria pending. "
+    "Save this checkpoint before reading another large result or starting more work."
 )
 
 # =============================================================================

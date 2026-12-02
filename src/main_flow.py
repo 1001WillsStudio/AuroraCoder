@@ -30,6 +30,7 @@ from .config import (
     MAX_STREAMING_RETRIES,
     SYSTEM_MESSAGE_TEMPLATE, DISPLAY_GUIDE, TERMINAL_ENV_NOTE,
     CONTEXT_WINDOW_TOKENS, CONTEXT_WARN_THRESHOLD,
+    GOAL_CHECKPOINT_THRESHOLD, GOAL_CHECKPOINT_NOTICE,
     CONTINUATION_TOOL_RESULT,
     _CONTINUATION_NOTICE_MARKER, CONTINUATION_NOTICE,
 )
@@ -251,6 +252,7 @@ def generate_chat_responses_stream_native(
     # Read the user's training-data preference *once* — it cannot change mid-request.
     save_training = load_save_training_flag()
     retrying_empty_reply = False
+    goal_checkpoint_reminded = False
 
     while iteration_count < max_iterations:
         if stopped():
@@ -268,11 +270,16 @@ def generate_chat_responses_stream_native(
         )
         
         api_messages = messages_for_provider(messages)
+        remind_goal_checkpoint = False
         if task_tools and tools_override is None:
             task_schemas = task_tools.schemas()
             tools_for_iteration = task_schemas if starting_goal else [*tools_for_iteration, *task_schemas]
             system = api_messages[0]
             task_context = task_tools.prompt()
+            remind_goal_checkpoint = (task_tools.active and not goal_checkpoint_reminded and context_window > 0
+                                       and GOAL_CHECKPOINT_THRESHOLD <= total_tokens / context_window < CONTEXT_WARN_THRESHOLD)
+            if remind_goal_checkpoint:
+                task_context = f"{task_context}\n\n{GOAL_CHECKPOINT_NOTICE}"
             api_messages = [{**system, "content": f"{system['content']}\n\n{task_context}"}, *api_messages[1:]]
 
         if retrying_empty_reply:
@@ -441,6 +448,7 @@ def generate_chat_responses_stream_native(
                     _main_logger.debug("Could not close the model response stream")
 
         streaming_errors = 0
+        goal_checkpoint_reminded = goal_checkpoint_reminded or remind_goal_checkpoint
         if goal_limit:
             # A capped response can contain partial arguments or text. Only
             # completed messages belong in the successor's saved history.
@@ -505,8 +513,10 @@ def generate_chat_responses_stream_native(
             yield {"messages": messages, "status": "interrupted", "provider": provider_id}
             return
 
-        # Warn once when estimated context nears the model's window.
-        if context_window and current_usage and not _has_continuation_notice_been_shown(messages):
+        # Ordinary chats can call the continuation tool after the warning.
+        # Active Goals hand off at that boundary and receive an earlier reminder.
+        active_goal = task_tools and task_tools.active
+        if not active_goal and context_window and current_usage and not _has_continuation_notice_been_shown(messages):
             if total_tokens / context_window >= CONTEXT_WARN_THRESHOLD:
                 messages.append({
                     "role": "system",
@@ -534,7 +544,7 @@ def generate_chat_responses_stream_native(
             if idx is not None:
                 panel.refresh(messages, at_index=idx)
 
-        if task_tools and task_tools.active and context_window and total_tokens / context_window >= CONTEXT_WARN_THRESHOLD:
+        if active_goal and context_window and total_tokens / context_window >= CONTEXT_WARN_THRESHOLD:
             yield {"messages": messages, "status": "context_limit_reached", "provider": provider_id}
             return
 
