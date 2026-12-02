@@ -18,3 +18,5 @@ The recordings use the production desktop build and gateway, a scripted worker, 
 4. From the same gateway, use `aurora-coder goal status --goal GOAL_ID` to inspect the checks and `aurora-coder goal activity --goal GOAL_ID` to read the handoff history. The CLI also supports exact direction receipts. [CLI usage](../../npm-package/README.md#manage-goals-from-the-terminal)
 
 The restart boundaries are covered by `tests/test_published_continuation.py`. The test interrupts the worker claim after the Goal owner moves and verifies that restart reopens the same successor with its evidence, saved options, and queued direction. In an additional offline Docker check, the gateway process was killed before claiming the successor and after dispatching it. The saved Goal completed after the first restart, and the second restart paused the Goal without a second worker dispatch. `tests/test_saved_chat_fork.py` checks publication failures, receipt replay, and reuse of the saved fork after source deletion.
+
+[Terminal handoff example](TERMINAL_HANDOFF.md) shows how the gateway keeps a detached job handle available after the agent continues in a new chat.
