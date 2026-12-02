@@ -92,7 +92,9 @@ function gatewayApi(address) {
 
 function client(address, env) {
   const base = gatewayApi(address || env.AURORACODER_GATEWAY_URL || "http://127.0.0.1:8081");
-  let token = env.AURORACODER_ACCESS_TOKEN;
+  const suppliedToken = env.AURORACODER_ACCESS_TOKEN;
+  const password = env.AURORACODER_ACCESS_PASSWORD;
+  let token = suppliedToken;
 
   async function request(path, { method = "GET", body, timeout = 10000 } = {}) {
     const headers = token ? { Authorization: `Bearer ${token}` } : {};
@@ -109,14 +111,28 @@ function client(address, env) {
     return response.json();
   }
 
-  async function login() {
-    if (token || !env.AURORACODER_ACCESS_PASSWORD) return;
-    const result = await request("auth/login", { method: "POST", body: { password: env.AURORACODER_ACCESS_PASSWORD } });
+  async function login(timeout) {
+    if (token || !password) return;
+    const result = await request("auth/login", { method: "POST", body: { password }, timeout });
     if (typeof result.token !== "string" || !result.token) throw new Error("AuroraCoder did not return an access token.");
     token = result.token;
   }
 
-  return { request, login };
+  async function readDuringWait(path, { timeout }) {
+    const deadline = performance.now() + timeout;
+    const remaining = () => Math.max(1, Math.ceil(deadline - performance.now()));
+    await login(remaining());
+    try {
+      return await request(path, { timeout: remaining() });
+    } catch (error) {
+      if (error.status !== 401 || suppliedToken || !password) throw error;
+      token = undefined;
+      await login(remaining());
+      return request(path, { timeout: remaining() });
+    }
+  }
+
+  return { request, login, readDuringWait };
 }
 
 async function exactGoal(request, id, timeout) {
@@ -184,8 +200,8 @@ async function runGoalCli(argv, env = process.env) {
     return 0;
   }
   const options = parse(command, args);
-  const { request, login } = client(options.gateway, env);
-  await login();
+  const { request, login, readDuringWait } = client(options.gateway, env);
+  if (command !== "wait") await login();
   let exit = 0;
   let result;
   if (command === "create") {
@@ -207,7 +223,7 @@ async function runGoalCli(argv, env = process.env) {
     if (options.cursor) params.set("cursor", options.cursor);
     result = await request(`goals?${params}`);
   } else if (command === "wait") {
-    ({ exit, result } = await waitForGoal(request, options.goal, options));
+    ({ exit, result } = await waitForGoal(readDuringWait, options.goal, options));
   } else if (command === "activity") {
     const params = new URLSearchParams();
     if (options.limit) params.set("limit", integer(options.limit, "--limit", 1, 100));

@@ -96,3 +96,63 @@ def test_packaged_goal_cli_uses_current_owner_and_waits_across_a_new_chat():
         ("POST", "/api/goals/fixture-goal/pause", "Bearer fixture-only",
          {"conversation_id": "chat-successor", "revision": 10, "expected_run_id": run_id}),
     ]
+
+
+@pytest.mark.skipif(NODE is None, reason="Node is required for the npm CLI")
+@pytest.mark.parametrize("supplied_token", [False, True])
+def test_packaged_goal_wait_handles_a_gateway_login_reset(supplied_token):
+    login_count = 0
+    polls = []
+
+    class Gateway(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def reply(self, status, value):
+            body = json.dumps(value).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self):
+            nonlocal login_count
+            assert self.path == "/api/auth/login"
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert body == {"password": "fixture-only"}
+            login_count += 1
+            self.reply(200, {"token": f"session-{login_count}"})
+
+        def do_GET(self):
+            assert self.path == "/api/goals/fixture-goal"
+            received = self.headers.get("Authorization")
+            polls.append(received)
+            required = "Bearer session-1" if len(polls) == 1 else "Bearer session-2"
+            if received != required:
+                self.reply(401, {"detail": "Login was lost when the gateway restarted."})
+                return
+            status = "active" if len(polls) == 1 else "completed"
+            self.reply(200, {"task": {"id": "fixture-goal", "status": status, "conversation_id": "saved-successor"}})
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Gateway) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        gateway = f"http://127.0.0.1:{server.server_port}"
+        env = {**os.environ, "AURORACODER_ACCESS_PASSWORD": "fixture-only",
+               "AURORACODER_ACCESS_TOKEN": "session-1" if supplied_token else ""}
+        try:
+            result = subprocess.run([NODE, str(CLI), "goal", "wait", "--gateway", gateway, "--goal", "fixture-goal",
+                                     "--timeout", "2", "--interval", "100"],
+                                    capture_output=True, text=True, env=env, timeout=8)
+        finally:
+            server.shutdown()
+            thread.join()
+
+    if supplied_token:
+        assert result.returncode == 1 and "401" in result.stderr
+        assert login_count == 0 and polls == ["Bearer session-1"] * 2
+    else:
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout)["task"]["status"] == "completed"
+        assert login_count == 2 and polls == ["Bearer session-1", "Bearer session-1", "Bearer session-2"]
