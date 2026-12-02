@@ -977,7 +977,7 @@ function App() {
         onOpenSettings={() => { setShowSettings(true); setSidebarOpen(false) }}
       />
 
-      <main className="main-content">
+      <main className="main-content" data-empty-chat={messages.length === 0 && !urlRestorePending}>
         <div className="chat-container" ref={chatContainerRef}>
           {forkError && <p className="conversation-fork-error" role="alert">{t(forkError)}</p>}
           {messages.length === 0 && !urlRestorePending ? (
