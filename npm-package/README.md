@@ -70,9 +70,14 @@ aurora-coder goal list --query "release" --status paused
 aurora-coder goal status --goal GOAL_ID
 aurora-coder goal resume --goal GOAL_ID --provider opencode --model glm-5.3
 aurora-coder goal wait --goal GOAL_ID --timeout 900
+aurora-coder goal activity --goal GOAL_ID
+aurora-coder goal steer --goal GOAL_ID --message "Verify the saved result after the restart."
+aurora-coder goal direction --goal GOAL_ID --receipt RECEIPT_ID
 ```
 
-Use `--gateway` or `AURORACODER_GATEWAY_URL` to override the default gateway `http://127.0.0.1:8081`. Set `AURORACODER_ACCESS_TOKEN` or `AURORACODER_ACCESS_PASSWORD` in the local environment for an authenticated gateway. Commands return JSON. `wait` follows the same Goal as its owning conversation changes and returns `0` on completion, `2` on pause, or `3` on timeout. Pass the `next_cursor` from `list` with the same filters to get the next page.
+Use `--gateway` or `AURORACODER_GATEWAY_URL` to override the default gateway `http://127.0.0.1:8081`. Set `AURORACODER_ACCESS_TOKEN` or `AURORACODER_ACCESS_PASSWORD` in the local environment for an authenticated gateway. Commands return JSON. `wait` follows the same Goal as its owning conversation changes and returns `0` on completion, `2` on pause, or `3` on timeout. Pass the `next_cursor` from `list` or `activity` as `--cursor` with the same filters to get the next page.
+
+`steer` resolves the current active run and returns a receipt for the submitted direction. If it cannot confirm a submission, repeat the command with the same message and the printed `--receipt`, `--chat`, and `--run` values, or query the receipt with `direction`.
 
 ### Environment Variables
 
