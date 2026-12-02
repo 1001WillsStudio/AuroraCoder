@@ -214,9 +214,9 @@ function HistoryDrawer({ conversations, activeIds, currentConversationId, onSele
 
       <div className="history-drawer-search">
         <Search size={14} />
-        <input
+        <textarea
           ref={searchRef}
-          type="text"
+          rows={2}
           placeholder={t('history.search')}
           aria-label={t('history.searchChats')}
           maxLength={250}
