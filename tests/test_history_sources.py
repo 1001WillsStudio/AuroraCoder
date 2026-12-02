@@ -51,6 +51,17 @@ def test_history_sources_use_only_the_active_user_turn_and_exact_visible_message
     headers = {"Authorization": "Bearer " + token_response["token"]}
     public = client.get("/api/history/source", params=earlier_ref, headers=headers).raise_for_status().json()
     assert public == read[0]
+    public_search = "/api/history/search"
+    assert client.get(public_search, params={"q": "复盘交付"}).status_code == 401
+    public_matches = client.get(public_search, params={"q": "复盘交付"}, headers=headers).raise_for_status().json()["matches"]
+    assert {hit["conversation_id"] for hit in public_matches} == {current, earlier, later}
+    assert client.get(public_search, params={"q": "secret"}, headers=headers).raise_for_status().json() == {"matches": []}
+    assert client.get(public_search, params={"q": "复盘交付", "limit": 25}, headers=headers).status_code == 422
+    store.save_messages(later, [{"role": "assistant", "content": "ß" * 380 + "STRAẞE found at the end."}])
+    public_hits = client.get(public_search, params={"q": "strasse", "limit": 1}, headers=headers).raise_for_status().json()["matches"]
+    assert len(public_hits) == 1 and "STRAẞE" in public_hits[0]["snippet"]
+    assert len(public_hits[0]["snippet"]) <= 320
+    assert client.get("/api/history/source", params={key: public_hits[0][key] for key in fields}, headers=headers).raise_for_status().json()["text"].endswith("found at the end.")
 
     label = "Verify the saved fixture result"
     goal = store.tasks.start(current, TaskStart(objective=label, items=[label]), str(tmp_path), label, TaskResume())

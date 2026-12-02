@@ -5,7 +5,7 @@ import { readTask } from '../services/api'
 import { historySourcePath } from '../utils/historySource'
 import '../styles/task-checklist.css'
 
-export default function TaskChecklist({ conversationId, isStreaming, onOpenConversation }) {
+export default function TaskChecklist({ conversationId, isStreaming, onOpenConversation, hiddenGoalId }) {
   const { t } = useLanguage()
   const [snapshot, setSnapshot] = useState(null)
   const task = snapshot?.task
@@ -33,16 +33,18 @@ export default function TaskChecklist({ conversationId, isStreaming, onOpenConve
     }
   }, [conversationId, active, isStreaming])
 
-  if (!task) return null
+  const visible = task && task.id !== hiddenGoalId
+  const previous = (snapshot?.completed_tasks || []).filter(item => item.id !== hiddenGoalId)
+  if (!visible && !previous.length) return null
 
   return (
     <section className="task-checklist" aria-label={t('task.title')}>
-      <TaskCard key={task.id} task={task} conversationId={conversationId}
-        onOpenConversation={onOpenConversation} initiallyExpanded />
-      {!!snapshot.completed_tasks?.length && (
+      {visible && <TaskCard key={task.id} task={task} conversationId={conversationId}
+        onOpenConversation={onOpenConversation} initiallyExpanded />}
+      {!!previous.length && (
         <details className="task-checklist-history">
-          <summary>{t('task.history')} ({snapshot.completed_tasks.length})</summary>
-          {snapshot.completed_tasks.map(completed => (
+          <summary>{t('task.history')} ({previous.length})</summary>
+          {previous.map(completed => (
             <TaskCard key={completed.id} task={completed} conversationId={conversationId}
               onOpenConversation={onOpenConversation} />
           ))}

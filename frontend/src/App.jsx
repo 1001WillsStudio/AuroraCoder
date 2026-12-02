@@ -71,6 +71,7 @@ function saveComposerDraft(map, id, text, files) {
 }
 
 function App() {
+  const [directoryGoalId, setDirectoryGoalId] = useState(null)
   const { t } = useLanguage()
 
   // ── Auth state ───────────────────────────────────────────────────────
@@ -1049,11 +1050,13 @@ function App() {
         )}
 
         {viewMode !== 'subagent' && <>
-          <GoalDirectory conversationId={conversationId} onOpenConversation={handleLoadConversation} />
+          <GoalDirectory conversationId={conversationId} onOpenConversation={handleLoadConversation}
+            onVisibleGoalChange={setDirectoryGoalId} />
           <HistorySource conversationId={conversationId} />
           <TaskChecklist
             key={conversationId || 'new'}
             conversationId={conversationId}
+            hiddenGoalId={directoryGoalId}
             isStreaming={isStreaming}
             onOpenConversation={handleLoadConversation}
           />

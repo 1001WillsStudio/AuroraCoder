@@ -399,6 +399,10 @@ export function readHistorySource(reference, signal) {
   return goalResponse(`/history/source?${params}`, { signal })
 }
 
+export function searchSavedHistory(query, signal) {
+  return goalResponse(`/history/search?${new URLSearchParams({ q: query })}`, { signal })
+}
+
 export async function submitTaskSteering(conversationId, { receipt, message, attachedFiles }) {
   const response = await fetch(`${API_BASE}/conversations/${encodeURIComponent(conversationId)}/task/steering`, {
     method: 'POST',

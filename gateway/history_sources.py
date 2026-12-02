@@ -48,7 +48,7 @@ def _anchor(conversation_id: str, index: int, role: str, content: str) -> str:
     return "msg1:" + sha256(encoded).hexdigest()[:32]
 
 
-def _recent_chats(store: ConversationStore, source: str, workspace: str) -> list[dict]:
+def _recent_chats(store: ConversationStore, source: str | None, workspace: str) -> list[dict]:
     return [meta for meta in store.list_conversations(conv_type="user_chat")
             if meta["id"] != source and visible_chat(store, meta["id"], workspace)]
 
@@ -66,7 +66,25 @@ def list_history(store: ConversationStore, source: str, workspace: str, request:
             "next_before": page[-1]["id"] if len(chats) > request.limit else None}
 
 
-def search_history(store: ConversationStore, source: str, workspace: str, request: HistorySearch) -> dict:
+def _matching_line(text: str, query: str) -> str | None:
+    for line in text.splitlines():
+        folded = line.casefold()
+        start = folded.find(query)
+        if start < 0:
+            continue
+        if len(folded) != len(line):
+            position = 0
+            for index, character in enumerate(line):
+                position += len(character.casefold())
+                if position > start:
+                    start = index
+                    break
+        left = max(0, start - min(64, max(0, 320 - len(query))))
+        return line[left:left + 320]
+    return None
+
+
+def search_history(store: ConversationStore, source: str | None, workspace: str, request: HistorySearch) -> dict:
     query = request.query.strip().casefold()
     hits = []
     if query:
@@ -75,9 +93,7 @@ def search_history(store: ConversationStore, source: str, workspace: str, reques
             cid = meta["id"]
             messages = _public_messages(store, cid)
             for index, (role, text) in enumerate(messages):
-                # Clip a matching line, keeping the original bytes even when
-                # case folding expands a character such as ß.
-                snippet = next((line[:320] for line in text.splitlines() if query in line.casefold()), None)
+                snippet = _matching_line(text, query)
                 if snippet is None:
                     continue
                 hits.append({"conversation_id": cid, "index": index, "anchor": _anchor(cid, index, role, text),

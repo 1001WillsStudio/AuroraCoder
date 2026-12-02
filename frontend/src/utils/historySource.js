@@ -23,11 +23,20 @@ export function historySourcePath(ref) {
   return `${conversationPath(ref.conversation_id)}?${new URLSearchParams({ source_index: ref.index, source_anchor: ref.anchor })}`
 }
 
+export function parseHistoryData(result) {
+  if (typeof result !== 'string' || !result.startsWith(RESULT_MARKER)) return null
+  try {
+    return JSON.parse(result.slice(RESULT_MARKER.length))
+  } catch {
+    return null
+  }
+}
+
 export function verifiedHistoryResults(toolName, args, result) {
   if (toolName !== 'read_conversation' && toolName !== 'read_conversation_batch') return []
-  if (typeof result !== 'string' || !result.startsWith(RESULT_MARKER)) return []
+  const parsed = parseHistoryData(result)
+  if (!parsed) return []
   try {
-    const parsed = JSON.parse(result.slice(RESULT_MARKER.length))
     const requested = toolName === 'read_conversation_batch' ? args.references : [args]
     const rows = toolName === 'read_conversation_batch' ? parsed.messages : [parsed]
     if (!Array.isArray(requested) || !Array.isArray(rows) || rows.length !== requested.length) return []

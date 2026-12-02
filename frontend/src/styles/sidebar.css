@@ -575,6 +575,18 @@
   white-space: nowrap;
 }
 
+.history-message-result {
+  text-decoration: none;
+}
+
+.history-drawer-item-preview {
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .history-drawer-item-meta {
   display: flex;
   align-items: center;

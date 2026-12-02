@@ -11,7 +11,7 @@ function goalFromAddress() {
   return ids.length === 1 && /^[A-Za-z0-9_-]{1,100}$/.test(ids[0]) ? ids[0] : null
 }
 
-export default function GoalDirectory({ conversationId, onOpenConversation }) {
+export default function GoalDirectory({ conversationId, onOpenConversation, onVisibleGoalChange }) {
   const { t } = useLanguage()
   const panel = useId()
   const [initial] = useState(goalFromAddress)
@@ -29,6 +29,12 @@ export default function GoalDirectory({ conversationId, onOpenConversation }) {
   const pendingCreation = useRef(null)
   const listSignal = useRef(null)
   const operation = useRef(false)
+  const visibleGoal = open && selected === detail?.id ? selected : null
+
+  useEffect(() => {
+    onVisibleGoalChange?.(visibleGoal)
+    return () => onVisibleGoalChange?.(null)
+  }, [visibleGoal, onVisibleGoalChange])
 
   useEffect(() => {
     const restore = () => {

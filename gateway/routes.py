@@ -640,6 +640,18 @@ async def read_history_source(
     return _history_lookup(read_history, store, None, task_workspace(), reference, {})
 
 
+@app.get("/api/history/search")
+async def search_saved_history(
+    q: Annotated[str, Query(min_length=1, max_length=250)],
+    limit: Annotated[int, Query(ge=1, le=24)] = 12,
+):
+    workspace = task_workspace()
+    result = await asyncio.to_thread(search_history, store, None, workspace, HistorySearch(query=q, limit=limit))
+    if task_workspace() != workspace:
+        raise HTTPException(status_code=409, detail="The workspace changed during the search.")
+    return result
+
+
 class TaskSteeringSubmission(BaseModel):
     receipt: uuid.UUID
     goal_id: str | None = Field(default=None, min_length=1, max_length=100)
