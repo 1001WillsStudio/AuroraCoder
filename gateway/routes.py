@@ -578,10 +578,15 @@ async def cancel_conversation_stream(conversation_id: str):
     """
     task_cid = None
     async with _turn_admission_lock(conversation_id):
-        store.stop_pending_continuation(conversation_id, task_workspace())
+        workspace = task_workspace()
         task = store.tasks.get(conversation_id)
-        if task and task.workspace == task_workspace() and (pending := store.pending_goal_continuations(task.workspace).get(task.id)):
-            store.stop_pending_continuation(pending, task.workspace)
+        if ((task and task.workspace != workspace)
+                or (store.get_metadata(conversation_id, workspace=workspace) is None
+                    and store.get_metadata(conversation_id) is not None)):
+            raise ConversationWorkspaceMismatch("Reopen this conversation in its original workspace before cancelling.")
+        store.stop_pending_continuation(conversation_id, workspace)
+        if task and (pending := store.pending_goal_continuations(workspace).get(task.id)):
+            store.stop_pending_continuation(pending, workspace)
             task = store.tasks.find(task.id)
         stream = active_streams.get(conversation_id)
         if task and task.status == "active" and (not stream or stream.task_active):

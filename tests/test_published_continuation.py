@@ -72,6 +72,38 @@ async def test_pending_stream_refuses_a_different_workspace_even_for_a_legacy_la
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_source", [False, True])
+async def test_cancelling_a_saved_goal_requires_its_original_workspace(tmp_path, monkeypatch, legacy_source):
+    workspace = str(tmp_path / "original")
+    store = ConversationStore(tmp_path)
+    source = store.create_conversation(workspace=None if legacy_source else workspace)
+    turn = str(uuid4())
+    store.update_status(source, "max_iterations_reached", accepted_turn_id=turn)
+    objective = "Check the saved fixture."
+    options = TaskResume(provider="fixture", model="selected")
+    goal = store.tasks.start(source, TaskStart(objective=objective, items=[objective]), workspace, objective, options)
+    successor = store.publish_continuation(source, source_turn_id=turn, receipt="fixture-goal-cancel",
+                                           workspace=workspace, prompt=objective, provider="fixture",
+                                           options=options.model_dump(exclude_none=True),
+                                           goal=GoalContinuation(goal.id, goal.revision, "", 0))
+    monkeypatch.setattr(routes, "store", store)
+    monkeypatch.setattr(routes, "task_workspace", lambda: str(tmp_path / "other"))
+    monkeypatch.setattr(routes, "active_streams", {})
+
+    for conversation_id in (source, successor):
+        with pytest.raises(ConversationWorkspaceMismatch, match="original workspace"):
+            await routes.cancel_conversation_stream(conversation_id)
+    assert store.tasks.find(goal.id) == goal
+    assert store.pending_goal_continuations(workspace) == {goal.id: successor}
+
+    monkeypatch.setattr(routes, "task_workspace", lambda: workspace)
+    await routes.cancel_conversation_stream(source)
+    assert store.tasks.find(goal.id).status == "paused"
+    assert store.pending_goal_continuations(workspace) == {}
+    assert store.get_metadata(successor)["status"] == "interrupted"
+
+
+@pytest.mark.asyncio
 async def test_saved_launch_uses_original_options_once_even_when_dispatchers_race(tmp_path, monkeypatch):
     original = ConversationStore(tmp_path)
     _, _, successor = publish_fixture(original, tmp_path)
