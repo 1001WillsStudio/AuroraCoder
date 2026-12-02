@@ -23,10 +23,10 @@ export function historySourcePath(ref) {
   return `${conversationPath(ref.conversation_id)}?${new URLSearchParams({ source_index: ref.index, source_anchor: ref.anchor })}`
 }
 
-export function parseHistoryData(result) {
-  if (typeof result !== 'string' || !result.startsWith(RESULT_MARKER)) return null
+export function parseHistoryData(result, marker = RESULT_MARKER) {
+  if (typeof result !== 'string' || !result.startsWith(marker)) return null
   try {
-    return JSON.parse(result.slice(RESULT_MARKER.length))
+    return JSON.parse(result.slice(marker.length))
   } catch {
     return null
   }

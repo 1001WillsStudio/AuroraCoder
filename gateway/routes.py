@@ -45,9 +45,11 @@ from gateway.conversation_store import (
 )
 from gateway.goal_activity import page_goal_activity
 from gateway.goal_directory import page_goals
+from gateway.goal_results import list_goal_results, read_goal_result
 from gateway.history_sources import HistoryChanged, HistoryUnavailable, list_history, read_history, search_history, visible_chat
 from gateway.task_checklist import TaskChecklist, TaskConflict
 from src.task_checklist import TaskCheckpointUpdate, TaskEdit, TaskReopen, TaskRequestSlice, TaskResume, TaskStart
+from src.goal_result import GoalResultList, GoalResultRead
 from gateway.settings_store import (
     get_all_settings,
     update_settings as _store_update_settings,
@@ -645,6 +647,25 @@ async def batch_chat_history(conversation_id: str, body: HistoryBatch, request: 
     transcripts = {}
     return {"messages": [_history_lookup(read_history, store, conversation_id, workspace, reference, transcripts)
                          for reference in body.references]}
+
+
+def _goal_for_results(conversation_id: str, request: Request) -> TaskChecklist:
+    workspace = _history_workspace(conversation_id, request)
+    goal = store.tasks.get(conversation_id)
+    if (goal is None or goal.conversation_id != conversation_id or goal.workspace != workspace
+            or goal.status != "active" or not active_streams[conversation_id].task_active):
+        raise HTTPException(status_code=404, detail="Saved Goal results are unavailable for this turn.")
+    return goal
+
+
+@app.post("/internal/task-results/{conversation_id}/list")
+async def list_task_results(conversation_id: str, body: GoalResultList, request: Request):
+    return list_goal_results(store, _goal_for_results(conversation_id, request), body)
+
+
+@app.post("/internal/task-results/{conversation_id}/read")
+async def read_task_result(conversation_id: str, body: GoalResultRead, request: Request):
+    return _history_lookup(read_goal_result, store, _goal_for_results(conversation_id, request), body)
 
 
 @app.get("/api/history/source")

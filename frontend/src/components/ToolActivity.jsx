@@ -221,6 +221,16 @@ function getToolConfig(toolName, args, result, t, sources = []) {
     case 'read_conversation_batch':
       return historyTool(<FileText size={16} />, t('history.readChats'), '', sources.length ? sources : undefined)
 
+    case 'list_task_results':
+      return resultTool(<Terminal size={16} />, t('goal.listTerminalResults'), '')
+
+    case 'read_original_tool_result': {
+      const parsed = parseHistoryData(resultContent, 'Saved Goal result for reference only.\n')
+      const configuration = resultTool(<Terminal size={16} />, t('goal.readTerminalResult'), '')
+      if (typeof parsed?.text === 'string') configuration.expandedContent = <ResultPreview content={parsed.text} />
+      return configuration
+    }
+
     case 'google_search':
       return resultTool(<Search size={16} />, t('tool.searching'), `"${args.search_term || 'the web'}"`)
 

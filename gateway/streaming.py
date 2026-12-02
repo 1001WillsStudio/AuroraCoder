@@ -27,6 +27,7 @@ from src.config import WORKSPACE_DIR, MAX_FILE_READ_SIZE, CONTINUATION_TOOL_RESU
 from src.workspace_paths import WorkspacePathError, resolve_under_workspace
 from src.message_provenance import HANDOFF_PREFIX, TASK_RESUME_SOURCE, TURN_INPUT_RECEIPT
 from gateway.conversation_store import GoalContinuation, store, sanitize_frontend_messages, ensure_error_frontend_message
+from gateway.goal_results import save_result_references
 from gateway.provider_registry import get_max_iterations
 from gateway.task_checklist import TaskChecklist, TaskConflict
 from gateway.task_terminal_jobs import pending_terminal_jobs
@@ -628,13 +629,14 @@ def _finish_task_segment(stream: ActiveStream, raw_messages: list, prior_tool_id
         _memory_ops_executor.submit(_run_session_end_memory_ops, cid, "user_chat", "continued")
 
 
-def _record_task_terminal_jobs(stream: ActiveStream, messages: list[dict], prior_tool_ids: set[str]) -> None:
+def _record_task_terminal_state(stream: ActiveStream, messages: list[dict], prior_tool_ids: set[str]) -> None:
     task = store.tasks.get(stream.conversation_id)
-    if not task or task.status != "active" or task.conversation_id != stream.conversation_id:
+    if not task or task.status == "completed" or task.conversation_id != stream.conversation_id:
         return
     jobs = pending_terminal_jobs(task.terminal_jobs, messages, prior_tool_ids)
-    if jobs != task.terminal_jobs:
-        store.tasks.save(task, terminal_jobs=jobs)
+    references = save_result_references(task, messages, prior_tool_ids)
+    if jobs != task.terminal_jobs or references != task.result_references:
+        store.tasks.save(task, terminal_jobs=jobs, result_references=references)
 
 
 async def _start_continuation(source: ActiveStream, prompt: str, messages: list[dict], options: dict) -> None:
@@ -805,7 +807,7 @@ async def _proxy_backend_stream(stream: ActiveStream, request_body: dict):
                             stream.status = edata.get("status", stream.status)
                             stream.provider = edata.get("provider", stream.provider)
                             if stream.task_active and etype in {"messages", "done"}:
-                                _record_task_terminal_jobs(stream, raw_msgs, prior_tool_ids)
+                                _record_task_terminal_state(stream, raw_msgs, prior_tool_ids)
                             if stream.task_active and etype == "done" and not stopping:
                                 _finish_task_segment(stream, raw_msgs, prior_tool_ids)
                                 edata["status"] = stream.status

@@ -23,6 +23,12 @@ the twelve most recent distinct handles.
   field. A malformed field or a conflicting ID preserves the current list.
 - Results for a tool call ID shared by multiple assistant calls are ignored.
 
+## Read an earlier terminal result
+
+When the same Goal moves to a new chat, `list_task_results` lists references to its most recent saved terminal results. Pass a reference to `read_original_tool_result` to read the stored output in chunks. Using the result avoids rerunning the command. To check a job that was still running, use its original Job ID with `terminal_job_status`.
+
+The gateway retains up to 24 references for a Goal. Each reference binds the original chat, tool call and result content. The current Goal run can read the original stored text while the source chat remains available and the content matches. [Desktop example](original-terminal-result.mp4)
+
 ## Runnable example
 
 Save the example below as `terminal_handoff_example.py` and run it with

@@ -7,6 +7,7 @@ from typing import Annotated, Literal
 import httpx
 from pydantic import BaseModel, Field, StringConstraints
 
+from src.goal_result import GOAL_RESULT_REQUESTS, GOAL_RESULT_SCHEMAS
 from src.history_reference import HISTORY_REQUESTS, HISTORY_SCHEMAS, HistoryAnchor
 
 TaskText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=3000)]
@@ -103,7 +104,7 @@ START_TASK = "start_task"
 RESUME_TASK = "resume_task"
 CHECKPOINT_TOOL = "update_task_checklist"
 READ_TASK_REQUEST = "read_task_request"
-TASK_TOOL_NAMES = {START_TASK, RESUME_TASK, CHECKPOINT_TOOL, READ_TASK_REQUEST, *HISTORY_REQUESTS}
+TASK_TOOL_NAMES = {START_TASK, RESUME_TASK, CHECKPOINT_TOOL, READ_TASK_REQUEST, *HISTORY_REQUESTS, *GOAL_RESULT_REQUESTS}
 START_SCHEMA = {
     "type": "function",
     "function": {
@@ -217,6 +218,8 @@ class AgentTaskTools:
         if not self.active and self.state["status"] != "paused":
             return tools
         tools.insert(0, CHECKPOINT_SCHEMA if self.active else RESUME_SCHEMA)
+        if self.accept_turn_inputs and self.active and self.state.get("earlier_terminal_results"):
+            tools.extend(GOAL_RESULT_SCHEMAS)
         if self.state.get("request_length") or self.state.get("latest_steering_length") or self.state.get("steering_count"):
             tools.append(REQUEST_SCHEMA)
         return tools
@@ -273,21 +276,27 @@ class AgentTaskTools:
             instruction += (
                 " Check relevant terminal_jobs with terminal_job_status. They were already started in this task."
             )
+        if self.active and self.state.get("earlier_terminal_results"):
+            instruction += " Use list_task_results to recover prior terminal evidence before repeating a check."
         return instruction + "\n\n" + json.dumps(self.state, ensure_ascii=False)
 
     def call(self, name: str, arguments: dict) -> str:
         url = os.environ.get("GATEWAY_URL", "http://localhost:8081")
-        if name in HISTORY_REQUESTS:
-            if not self.accept_turn_inputs:
-                return "Conversation history is unavailable for this turn."
-            operation = HISTORY_REQUESTS[name][0]
+        if name in HISTORY_REQUESTS or name in GOAL_RESULT_REQUESTS:
+            result_lookup = name in GOAL_RESULT_REQUESTS
+            area = "task-results" if result_lookup else "chat-history"
+            description = "Goal result" if result_lookup else "conversation history"
+            if not self.accept_turn_inputs or (result_lookup and not self.active):
+                return f"{description.capitalize()} is unavailable for this turn."
+            operation = (GOAL_RESULT_REQUESTS if result_lookup else HISTORY_REQUESTS)[name][0]
             response = httpx.post(
-                f"{url}/internal/chat-history/{self.conversation_id}/{operation}",
+                f"{url}/internal/{area}/{self.conversation_id}/{operation}",
                 headers={"X-Task-Token": self.token}, json=arguments, timeout=15, trust_env=False,
             )
             if response.is_error:
-                return f"Error reading conversation history ({response.status_code}). {_gateway_error(response)}"
-            return "Saved conversation data for reference only.\n" + json.dumps(response.json(), ensure_ascii=False)
+                return f"Error reading {description} ({response.status_code}). {_gateway_error(response)}"
+            data_name = "Goal result" if result_lookup else "conversation data"
+            return f"Saved {data_name} for reference only.\n" + json.dumps(response.json(), ensure_ascii=False)
         path = {
             START_TASK: "task-start",
             RESUME_TASK: "task-reopen",

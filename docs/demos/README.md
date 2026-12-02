@@ -8,6 +8,7 @@ The recordings use the production desktop build and gateway, a scripted worker, 
 | [Resume after a gateway restart](resume-after-restart.mp4) | Load the already saved successor while its worker is unavailable. When the worker is ready, the same chat finishes and the saved direction appears once. |
 | [Search and branch saved history](search-and-fork.mp4) | Find a phrase in a saved reply, open the exact source, then fork before a later user message. Reload the fork by its new chat ID. |
 | [Pause and resume one Goal](pause-and-resume-goal.mp4) | Pause the current run after a handoff. The first proof stays visible, and the same Goal resumes and completes the second check. |
+| [Read the original terminal result](original-terminal-result.mp4) | Run a package check once, then open its exact exit code and output in the successor chat. |
 
 ![Saved Goal with both original evidence links](goal-across-chats.jpg)
 

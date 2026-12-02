@@ -10,6 +10,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, ValidationError
 from src.goal_acceptance import explicit_acceptance, unquoted_instruction_lines
+from src.goal_result import GoalResultAnchor, MAX_GOAL_RESULTS
 from src.history_reference import HistoryAnchor
 from src.message_provenance import TURN_INPUT_RECEIPT
 
@@ -119,6 +120,7 @@ class TaskChecklist(BaseModel):
     latest_steering: str = ""
     steering_entries: list[TaskSteeringEntry] = Field(default_factory=list)
     terminal_jobs: list[str] = Field(default_factory=list)
+    result_references: list[GoalResultAnchor] = Field(default_factory=list, max_length=MAX_GOAL_RESULTS)
     options: TaskResume = Field(default_factory=TaskResume)
     started: bool = False
     stalled: int = 0
@@ -162,7 +164,7 @@ class TaskChecklist(BaseModel):
         result = {
             **self.model_dump(exclude={
                 "conversation_ids", "options", "stalled", "handoff", "steering", "started", "request", "latest_steering",
-                "terminal_jobs", "steering_entries", "criteria_initialized", "criteria_change_index", "work_observations",
+                "terminal_jobs", "result_references", "steering_entries", "criteria_initialized", "criteria_change_index", "work_observations",
                 "generation", "evidence_sources", "activity",
             }),
             "conversation_id": self.conversation_id,
@@ -189,6 +191,8 @@ class TaskChecklist(BaseModel):
             state["latest_steering_length"] = len(applied[-1].content)
         if self.terminal_jobs:
             state["terminal_jobs"] = self.terminal_jobs
+        if any(ref.conversation_id in self.conversation_ids[:-1] for ref in self.result_references):
+            state["earlier_terminal_results"] = True
         if self.evidence_sources:
             state.update(self.model_dump(include={"evidence_sources"}))
         return state
