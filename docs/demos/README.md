@@ -13,6 +13,8 @@ The recordings use the production desktop build and gateway, a scripted worker, 
 
 ![Saved Goal with both original evidence links](goal-across-chats.jpg)
 
+[Wait from the CLI through a gateway restart](cli-wait-after-restart.mp4) shows the actual installed CLI command, selected gateway HTTP log lines, and the final response. The same command signs in again with its configured password, continues waiting on the saved Goal, and exits successfully after both checks pass. The playback uses the synthetic release fixture.
+
 ## Reproduce in a running instance
 
 1. Save two chats containing distinct short phrases. Search for each phrase in **All history** and open the matching original message.
