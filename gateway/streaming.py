@@ -581,7 +581,7 @@ def _finish_task_segment(stream: ActiveStream, raw_messages: list, prior_tool_id
     if not task or task.status != "active" or task.conversation_id != cid:
         return
     steering = bool(task.pending_steering)
-    if stream.status not in {"completed", "max_iterations_reached", "context_limit_reached"}:
+    if stream.status not in {"completed", "max_iterations_reached", "context_limit_reached", "completion_budget_reached"}:
         pause_task(cid, "error")
     elif task.verified and not steering:
         store.tasks.save(task, status="completed", reason="")
@@ -608,6 +608,9 @@ def _finish_task_segment(stream: ActiveStream, raw_messages: list, prior_tool_id
             return
         prompt = _scan_for_continuation(raw_messages, prior_tool_ids)
         handoff = prompt[-6000:] if isinstance(prompt, str) else task.handoff
+        if stream.status == "completion_budget_reached":
+            handoff = (f"{handoff}\nThe last model response reached its output limit before taking an action. "
+                       "Take one concrete step on the first unchecked item.")[-6000:].strip()
         store.save_messages(cid, raw_messages)
         if steering and task.progress.blocker:
             task = store.tasks.save(task, progress=task.progress.model_copy(update={"blocker": ""}))

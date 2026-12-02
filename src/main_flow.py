@@ -438,6 +438,9 @@ def generate_chat_responses_stream_native(
         # remaining task budget sending the same ineffective request.
         if not current_tool_calls:
             if not current_content.strip():
+                if finish_reason == "length" and task_tools and task_tools.active:
+                    yield {"messages": messages, "status": "completion_budget_reached", "provider": provider_id}
+                    return
                 if retrying_empty_reply or iteration_count >= max_iterations:
                     raise RuntimeError("The model provider returned no answer or tool call.")
                 retrying_empty_reply = True

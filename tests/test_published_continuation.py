@@ -260,3 +260,35 @@ def test_goal_recovers_after_ownership_move_but_before_worker_claim(tmp_path, mo
     assert transferred.steering_history[0].applied_to == successor
     assert reopened.tasks.find(goal.id).revision == transferred.revision
     assert reopened.claim_continuation(successor, str(tmp_path)) is None
+
+
+@pytest.mark.parametrize("stalled", [0, 1])
+def test_generation_limit_handoff_preserves_checks_and_stops_if_no_progress(tmp_path, monkeypatch, stalled):
+    store = ConversationStore(tmp_path)
+    source = store.create_conversation()
+    store.update_status(source, "completion_budget_reached")
+    labels = ["Verify the fixture build", "Verify the fixture integration"]
+    goal = store.tasks.start(source, TaskStart(objective="Verify release", items=labels), str(tmp_path),
+                             "Verify the fixture release", TaskResume())
+    progress = TaskCheckpointUpdate(items=[{"text": labels[0], "evidence": "Observed exit zero"}])
+    goal = store.tasks.checkpoint(goal, progress)
+    goal = store.tasks.save(goal, stalled=stalled)
+    stream = streaming.ActiveStream(source, initial_task_progress=goal.progress, status="completion_budget_reached")
+    monkeypatch.setattr(streaming, "store", store)
+    monkeypatch.setattr(streaming, "task_workspace", lambda: str(tmp_path))
+    monkeypatch.setattr(streaming, "active_streams", {source: stream})
+    monkeypatch.setattr(streaming, "_register_saved_continuation", lambda _: False)
+    monkeypatch.setattr(streaming, "_run_session_end_memory_ops", lambda *_: None)
+
+    streaming._finish_task_segment(stream, [{"role": "user", "content": "Verify the fixture release"}], set())
+
+    if stalled:
+        assert store.tasks.find(goal.id).status == "paused"
+        assert store.tasks.find(goal.id).reason == "no_progress" and stream.status == "interrupted"
+        assert stream.new_conversation_id is None
+    else:
+        assert stream.status == "continued"
+        body, seed = store.claim_continuation(stream.new_conversation_id, str(tmp_path))
+        assert body["task_state"]["progress"]["items"][0]["evidence"] == "Observed exit zero"
+        assert "reached its output limit" in store.tasks.find(goal.id).handoff
+        assert seed[0]["source"] == TASK_RESUME_SOURCE

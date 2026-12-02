@@ -4,6 +4,7 @@ import pytest
 from httpx import ReadError
 
 from src import main_flow
+from src.task_checklist import AgentTaskTools
 
 
 def chunk(content="", tool_calls=None, finish_reason="stop"):
@@ -38,6 +39,19 @@ def run_turn(max_iterations):
         [{"role": "system", "content": "Test."}, {"role": "user", "content": "Read the file."}],
         max_iterations=max_iterations,
     )
+
+
+def test_capped_reasoning_rolls_an_active_goal_without_saving_an_incomplete_reply(monkeypatch):
+    limited = chunk(finish_reason="length")
+    limited.choices[0].delta.reasoning_content = "A partial model thought."
+    requests = configure(monkeypatch, [iter([limited])])
+    task = AgentTaskTools("fixture", "fixture-token", {"status": "active"})
+    history = [{"role": "system", "content": "Test."}, {"role": "user", "content": "Verify the fixture."}]
+    events = list(main_flow.generate_chat_responses_stream_native(history, max_iterations=10, task_tools=task))
+    assert len(requests) == 1
+    assert events[-1]["status"] == "completion_budget_reached"
+    assert events[-1]["messages"] == history
+    assert [row["role"] for row in history] == ["system", "user"]
 
 
 def test_retry_keeps_iteration_and_does_not_reexecute_finished_tool(monkeypatch):

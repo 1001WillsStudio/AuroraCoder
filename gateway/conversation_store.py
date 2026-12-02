@@ -792,7 +792,8 @@ class ConversationStore:
                         and source.get("continuation_fingerprint", fingerprint) == fingerprint):
                     return child
                 raise ValueError("The source turn already has a different continuation.")
-            eligible = {"running", "completed", "max_iterations_reached", "context_limit_reached"} if goal else {"running"}
+            eligible = {"running", "completed", "max_iterations_reached", "context_limit_reached",
+                        "completion_budget_reached"} if goal else {"running"}
             if source.get("status") not in eligible:
                 raise ValueError("Only the current running turn can publish a continuation.")
 
