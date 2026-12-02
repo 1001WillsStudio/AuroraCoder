@@ -21,11 +21,15 @@ The recordings use the production desktop build and gateway, a scripted worker, 
 4. From the same gateway, use `aurora-coder goal status --goal GOAL_ID` to inspect the checks and `aurora-coder goal activity --goal GOAL_ID` to read the handoff history. Create or pause a Goal from the CLI and use its receipts to track submitted directions. [CLI usage](../../npm-package/README.md#manage-goals-from-the-terminal)
 5. A desktop direction sent from a running Goal carries the Goal and run IDs from its stream. If the run ends or moves before admission, the desktop restores the direction and attachments to the draft. A retry after a lost response carries the same run, message and receipt.
 
+An acknowledged direction can still confirm its original receipt after the accepting chat is removed while the Goal remains saved.
+
 History search keeps newly saved top-level chats in their original workspace, even when gateway instances share a persistent history directory. Opening a saved chat directly still shows its transcript. Older chats keep their existing history behavior.
 
 The agent can search for literal multiline text from a report or traceback. The match stays within a single saved message, and its source link opens the original text with the saved line endings.
 
 `tests/test_published_continuation.py` interrupts the worker claim after the Goal owner moves and verifies recovery of the same successor with its evidence, saved options, and queued direction. `tests/test_goal_directory.py` covers an explicit resume before dispatch, including retrying a lost response and pausing the waiting successor. Offline Docker runs killed the gateway before claim and after dispatch, for both automatic handoff and explicit resume. Before claim, the same successor finished the Goal after restart. After dispatch, the Goal stayed paused and the worker received one request. `tests/test_saved_chat_fork.py` checks publication failures, receipt replay, and reuse of the saved fork after source deletion.
+
+A Goal also stays eligible for recovery when its source stream finishes before the saved successor can be claimed.
 
 ```bash
 python -m pytest -q tests/test_published_continuation.py tests/test_goal_directory.py tests/test_task_steering_receipts.py

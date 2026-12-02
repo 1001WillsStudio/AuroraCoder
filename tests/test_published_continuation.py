@@ -1,6 +1,7 @@
 """Cover exact continuation publication, recovery, and cancellation."""
 
 import asyncio
+import json
 from uuid import uuid4
 
 import httpx
@@ -296,6 +297,46 @@ async def test_saved_goal_continues_with_a_legacy_user_reply_without_a_receipt(t
     assert calls[0]["messages"][-1][TURN_INPUT_RECEIPT] == "queued-direction"
     assert [entry.applied_to for entry in reopened.tasks.find(goal.id).steering_history] == [successor, successor]
     assert not await streaming.launch_saved_continuation(successor)
+
+
+@pytest.mark.asyncio
+async def test_source_finalizer_preserves_a_goal_when_worker_claim_fails(tmp_path, monkeypatch):
+    store = ConversationStore(tmp_path)
+    source = store.create_conversation()
+    turn = str(uuid4())
+    store.update_status(source, "running", accepted_turn_id=turn)
+    goal = store.tasks.start(source, TaskStart(objective="Verify the fixture", items=["Inspect the result"]),
+                             str(tmp_path), "Verify the fixture", TaskResume(provider="fixture", model="selected"))
+    goal = store.tasks.queue_steering(goal, "Keep the accepted fixture direction.", "queued-fixture-direction")
+    stream = streaming.ActiveStream(source, task_token="fixture-token", goal_id=goal.id, turn_id=turn,
+                                    initial_task_progress=goal.progress)
+    monkeypatch.setattr(streaming, "store", store)
+    monkeypatch.setattr(streaming, "WORKSPACE", tmp_path)
+    monkeypatch.setattr(streaming, "active_streams", {source: stream})
+    monkeypatch.setattr(streaming, "_streams_lock", asyncio.Lock())
+    monkeypatch.setattr(streaming, "_run_session_end_memory_ops", lambda *_: None)
+
+    def cannot_claim(_conversation_id):
+        raise OSError("The fixture interrupts the worker claim.")
+
+    monkeypatch.setattr(streaming, "_register_saved_continuation", cannot_claim)
+    history = [{"role": "user", "content": "Verify the fixture."}]
+    done = json.dumps({"status": "max_iterations_reached", "messages": history, "raw_messages": history})
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, text=f"event: done\ndata: {done}\n\n"))
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **options: real_client(transport=transport, **options))
+    await streaming._proxy_backend_stream(stream, {"messages": []})
+
+    child = stream.new_conversation_id
+    assert child and stream.finished and store.get_metadata(source)["status"] == "continued"
+    reopened = ConversationStore(tmp_path)
+    assert reopened.tasks.find(goal.id).status == "active"
+    assert reopened.pending_goal_continuations(str(tmp_path)) == {goal.id: child}
+    settings, inputs = reopened.claim_continuation(child, str(tmp_path))
+    assert settings["model"] == "selected"
+    assert inputs[-1][TURN_INPUT_RECEIPT] == "queued-fixture-direction"
+    assert reopened.tasks.find(goal.id).conversation_id == child
+    assert reopened.claim_continuation(child, str(tmp_path)) is None
 
 
 @pytest.mark.parametrize("stalled", [0, 1])

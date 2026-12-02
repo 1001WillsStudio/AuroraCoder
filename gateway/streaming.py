@@ -919,7 +919,10 @@ async def _proxy_backend_stream(stream: ActiveStream, request_body: dict):
         if not superseded:
             task = store.tasks.get(cid) if stream.task_active else None
             if task and task.conversation_id == cid and task.status == "active":
-                pause_task(cid, "paused" if stream.cancel_event.is_set() else "error")
+                successor = stream.new_conversation_id
+                waiting = successor and store.pending_goal_continuations(task.workspace).get(task.id) == successor
+                if not waiting:
+                    pause_task(cid, "paused" if stream.cancel_event.is_set() else "error")
             _persist_finished_stream(stream, persist_status)
 
         # Signal end to all subscribers
