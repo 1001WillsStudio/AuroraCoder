@@ -224,6 +224,8 @@ class AgentTaskTools:
     def prompt(self) -> str:
         if self.state is None:
             return (
+                "When the user requests an implementation or verification and supplies a labelled acceptance list, "
+                "call start_task with that list before inspecting files or collecting evidence. "
                 "When the user asks you to carry out a long-running task, a task likely to span context "
                 "windows, or work with several distinct verifiable outcomes, call start_task early. "
                 "Infer the objective and write the initial checklist yourself from the user's request. "
