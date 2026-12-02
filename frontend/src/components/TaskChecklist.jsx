@@ -51,7 +51,7 @@ export default function TaskChecklist({ conversationId, isStreaming, onOpenConve
   )
 }
 
-function TaskCard({ task, conversationId, onOpenConversation, initiallyExpanded = false }) {
+export function TaskCard({ task, conversationId, onOpenConversation, initiallyExpanded = false }) {
   const { t } = useLanguage()
   const [expanded, setExpanded] = useState(initiallyExpanded)
   const items = task.progress.items
@@ -88,6 +88,17 @@ function TaskCard({ task, conversationId, onOpenConversation, initiallyExpanded 
           </ul>
           {task.status !== 'completed' && task.progress.checkpoint && <p>{task.progress.checkpoint}</p>}
           {task.progress.blocker && <p className="task-checklist-notice">{task.progress.blocker}</p>}
+          {task.chats?.length > 1 && (
+            <ol className="goal-chat-chain" aria-label={t('goal.chats')}>
+              {task.chats.map((chat, index) => (
+                <li key={chat.conversation_id}>
+                  <button type="button" onClick={() => onOpenConversation(chat.conversation_id)}>
+                    {chat.title || `${t('goal.chat')} ${index + 1}`}
+                  </button>
+                </li>
+              ))}
+            </ol>
+          )}
         </div>
       )}
       {task.reason && task.reason !== 'paused' && (

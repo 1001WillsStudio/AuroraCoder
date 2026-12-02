@@ -355,6 +355,45 @@ export async function readTask(conversationId, signal) {
   return response.json()
 }
 
+async function goalResponse(path, options = {}) {
+  const response = await fetch(`${API_BASE}${path}`, { ...options, headers: _headers(options.headers) })
+  if (!response.ok) {
+    const error = new Error(`Goal request failed (${response.status})`)
+    error.status = response.status
+    throw error
+  }
+  return response.json()
+}
+
+export function listGoals({ query = '', status = '', cursor }, signal) {
+  const params = new URLSearchParams({ q: query })
+  if (status) params.set('status', status)
+  if (cursor) params.set('cursor', cursor)
+  return goalResponse(`/goals?${params}`, { signal })
+}
+
+export function readGoal(goalId, signal) {
+  return goalResponse(`/goals/${encodeURIComponent(goalId)}`, { signal })
+}
+
+export function saveNewGoal(conversationId, objective, criteria) {
+  return goalResponse(`/conversations/${encodeURIComponent(conversationId)}/task`, {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ objective, criteria }),
+  })
+}
+
+export function resumeGoal(goal) {
+  return goalResponse(`/conversations/${encodeURIComponent(goal.conversation_id)}/task/resume`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ goal_id: goal.id, revision: goal.revision }),
+  })
+}
+
+export function readHistorySource(reference, signal) {
+  const params = new URLSearchParams(reference)
+  return goalResponse(`/history/source?${params}`, { signal })
+}
+
 export async function submitTaskSteering(conversationId, { receipt, message, attachedFiles }) {
   const response = await fetch(`${API_BASE}/conversations/${encodeURIComponent(conversationId)}/task/steering`, {
     method: 'POST',

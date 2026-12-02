@@ -5,6 +5,9 @@ import { RotateCcw, X, ArrowDown, Menu } from 'lucide-react'
 import ChatMessage from './components/ChatMessage'
 import ChatInput from './components/ChatInput'
 import TaskChecklist from './components/TaskChecklist'
+import GoalDirectory from './components/GoalDirectory'
+import HistorySource from './components/HistorySource'
+import { historyReferenceFromUrl } from './utils/historySource'
 import useGoalSteering from './hooks/useGoalSteering'
 import LoginScreen from './components/LoginScreen'
 import Sidebar from './components/Sidebar'
@@ -711,7 +714,8 @@ function App() {
         draftInputsRef.current.delete(sourceId || '__new__')
         setQueuedFollowUp(carried)
       }
-      if (conv.status === STATUS.RUNNING || (carried && !isSubagent && conv.status === 'continued')) {
+      if (conv.status === STATUS.RUNNING || conv.status === 'continuation_pending' ||
+        (carried && !isSubagent && conv.status === 'continued')) {
         setIsStreaming(true)
         setSseReceived(false)
         abortControllerRef.current = new AbortController()
@@ -860,7 +864,8 @@ function App() {
       return undefined
     }
     let cancelled = false
-    Promise.resolve(handleLoadConversation(id, { skipNavigate: true, followContinuation: true }))
+    const exactSource = historyReferenceFromUrl(window.location.search, id)
+    Promise.resolve(handleLoadConversation(id, { skipNavigate: true, followContinuation: !exactSource }))
       .finally(() => {
         if (!cancelled) setUrlRestorePending(false)
       })
@@ -1043,14 +1048,16 @@ function App() {
           </div>
         )}
 
-        {viewMode !== 'subagent' && (
+        {viewMode !== 'subagent' && <>
+          <GoalDirectory conversationId={conversationId} onOpenConversation={handleLoadConversation} />
+          <HistorySource conversationId={conversationId} />
           <TaskChecklist
             key={conversationId || 'new'}
             conversationId={conversationId}
             isStreaming={isStreaming}
             onOpenConversation={handleLoadConversation}
           />
-        )}
+        </>}
 
         {viewMode !== 'subagent' && (
           <ChatInput

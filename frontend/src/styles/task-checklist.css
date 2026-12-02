@@ -16,6 +16,100 @@
   margin-top: 4px;
 }
 
+.goal-directory {
+  margin-bottom: 4px;
+}
+
+.history-source {
+  padding: 8px 12px;
+  margin-bottom: 4px;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-secondary);
+}
+
+.history-source blockquote {
+  max-height: 25vh;
+  overflow-y: auto;
+  margin: 6px 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.goal-directory .goal-directory-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.goal-directory-body {
+  max-height: 33vh;
+  overflow-y: auto;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-secondary);
+  padding: 8px;
+}
+
+.goal-directory-filters,
+.goal-directory-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 0;
+}
+
+.goal-directory-filters input {
+  flex: 1;
+  min-width: 0;
+}
+
+.goal-directory input,
+.goal-directory select,
+.goal-directory textarea {
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  padding: 5px 8px;
+  font: inherit;
+}
+
+.goal-directory-editor,
+.goal-directory-editor label {
+  display: grid;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.goal-directory-results {
+  list-style: none;
+  padding: 0;
+  margin: 4px 0;
+}
+
+.goal-directory-results button {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  text-align: left;
+}
+
+.goal-directory-results button span {
+  overflow-wrap: anywhere;
+}
+
+.goal-directory-results button small {
+  flex-shrink: 0;
+}
+
+.goal-chat-chain {
+  margin-top: 6px;
+  padding-left: 24px;
+}
+
 .task-checklist-history {
   max-height: 30vh;
   overflow-y: auto;

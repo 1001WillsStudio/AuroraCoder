@@ -448,3 +448,8 @@
   border-top: 1px solid var(--border-subtle);
   padding-top: 8px;
 }
+.tool-history-sources {
+  margin: 0 0 8px;
+  padding-left: 20px;
+  overflow-wrap: anywhere;
+}

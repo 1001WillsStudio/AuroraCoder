@@ -6,6 +6,7 @@ import {
   BookmarkPlus, BookmarkX, Brain, HelpCircle, ClipboardCheck
 } from 'lucide-react'
 import useLanguage from '../hooks/useLanguage'
+import { historySourcePath, verifiedHistoryResults } from '../utils/historySource'
 import {
   stripPanelMarkup,
   toolActivityFinishClass,
@@ -84,6 +85,7 @@ function ToolActivityItem({ toolCall, result, onStop, onLoadConversation, childC
   }
 
   const config = getToolConfig(toolCall.name, args, displayResult, t)
+  const sources = verifiedHistoryResults(toolCall.name, args, result?.content)
   
   const formatElapsed = (seconds) => {
     if (seconds < 60) return `${seconds}s`
@@ -160,6 +162,13 @@ function ToolActivityItem({ toolCall, result, onStop, onLoadConversation, childC
       
       {config.hasExpandedView && expanded && (
         <div className="tool-activity-content">
+          {!!sources.length && <ul className="tool-history-sources" aria-label={t('history.exactSource')}>
+            {sources.map(source => <li key={historySourcePath(source)}>
+              <a href={historySourcePath(source)} target="_blank" rel="noreferrer">
+                {t('history.openSource')}{source.title ? ` · ${source.title}` : ''}
+              </a>
+            </li>)}
+          </ul>}
           {config.expandedContent}
         </div>
       )}
@@ -185,6 +194,14 @@ function getToolConfig(toolName, args, result, t) {
   }
 
   switch (toolName) {
+    case 'search_conversations':
+      return resultTool(<Search size={16} />, t('history.searchChats'), args.query || '')
+
+    case 'list_conversations':
+    case 'read_conversation':
+    case 'read_conversation_batch':
+      return resultTool(<FileText size={16} />, t('history.readChats'), '')
+
     case 'google_search':
       return resultTool(<Search size={16} />, t('tool.searching'), `"${args.search_term || 'the web'}"`)
 
