@@ -27,7 +27,7 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request, UploadFile, File, Form, Header, Query
 from fastapi.responses import JSONResponse, StreamingResponse, FileResponse
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from src import opencode_go
 from src.config import WORKSPACE_DIR
@@ -40,7 +40,9 @@ try:
 except ImportError:
     ConfigManager = None
 
-from gateway.conversation_store import CONTINUATION_PENDING, store, frontend_messages_for_status, messages_for_retry, require_conversation_id
+from gateway.conversation_store import (
+    CONTINUATION_PENDING, ForkConflict, store, frontend_messages_for_status, messages_for_retry, require_conversation_id,
+)
 from gateway.goal_activity import page_goal_activity
 from gateway.goal_directory import page_goals
 from gateway.history_sources import HistoryChanged, HistoryUnavailable, list_history, read_history, search_history, visible_chat
@@ -119,6 +121,13 @@ class ConversationSave(BaseModel):
     parent_id: Optional[str] = None
     session_id: Optional[str] = None
     type: str = Field("user_chat")
+
+
+class ForkRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    receipt: uuid.UUID = Field(default_factory=uuid.uuid4)
+    before_user_message: int | None = Field(default=None, ge=0, strict=True)
+    expected_message: str | None = Field(default=None, max_length=512_000)
 
 
 class _SettingsUpdate(BaseModel):
@@ -257,7 +266,8 @@ async def _start_chat_turn(request: Request, body: dict, t0: float, t1: float, *
                            after_current_turn: bool = False):
     conversation_id = body["conversation_id"]
     cid_tag = conversation_id[:8]
-    if (store.get_metadata(conversation_id) or {}).get("status") == CONTINUATION_PENDING:
+    metadata = store.get_metadata(conversation_id) or {}
+    if metadata.get("status") == CONTINUATION_PENDING:
         raise HTTPException(status_code=409, detail="The saved continuation is waiting to start.")
     if conversation_id not in active_streams:
         store.recover_turn_write(conversation_id)
@@ -333,9 +343,11 @@ async def _start_chat_turn(request: Request, body: dict, t0: float, t1: float, *
             frontend_messages=store.get_frontend_messages(conversation_id),
         )
         body["message"] = None
+    elif metadata.get("forked_from_id"):
+        body["messages"] = store.get_messages(conversation_id)
     elif prefer_saved_history:
         # A desktop snapshot can be stale after streaming, reconnection or
-        # another tab's turn. A new fork has no saved history yet.
+        # another tab's turn.
         saved = store.get_messages(conversation_id)
         if saved:
             body["messages"] = saved
@@ -1545,6 +1557,23 @@ async def get_conversation_children(conversation_id: str):
     """List child conversations (subagents) spawned by this conversation."""
     children = store.get_children(conversation_id)
     return {"children": children}
+
+
+@app.post("/api/conversations/{conversation_id}/fork", status_code=201)
+async def fork_conversation(conversation_id: str, body: ForkRequest):
+    if (body.before_user_message is None) != (body.expected_message is None):
+        raise HTTPException(status_code=422, detail="Provide the selected user message and its ordinal together.")
+    async with _turn_admission_lock(conversation_id):
+        if conversation_id not in active_streams:
+            store.recover_turn_write(conversation_id)
+        try:
+            fork_id = store.fork_conversation(conversation_id, fork_id=str(body.receipt), workspace=task_workspace(),
+                                              before_user_message=body.before_user_message, expected_message=body.expected_message)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Conversation not found.") from exc
+        except ForkConflict as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"id": fork_id, "forked_from_id": conversation_id}
 
 
 @app.delete("/api/conversations/{conversation_id}")

@@ -355,6 +355,8 @@ const LANG = {
     'app.forkConversation': 'Fork conversation before this message',
     'app.forkAnyway': 'Fork anyway',
     'app.forkWarning': '{count} code/terminal tool(s) ran after this point — workspace state will NOT be restored.',
+    'app.forkChanged': 'The saved chat changed. Reload it and try forking again.',
+    'app.forkFailed': 'Could not confirm the fork. Retry from the same message.',
 
     // ── Theme names ────────────────────────────────────────────────
   },
@@ -701,6 +703,8 @@ const LANG = {
     'app.forkConversation': '在此消息之前分叉对话',
     'app.forkAnyway': '仍然分叉',
     'app.forkWarning': '{count} 个工具在此点之后运行 — 工作区状态将不会恢复。',
+    'app.forkChanged': '已保存的对话有变化。请重新加载后再分叉。',
+    'app.forkFailed': '无法确认分叉。可以从同一条消息重试。',
 
     // ── Theme names ────────────────────────────────────────────────
   },

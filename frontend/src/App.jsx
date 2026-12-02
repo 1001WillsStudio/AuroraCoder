@@ -13,7 +13,7 @@ import LoginScreen from './components/LoginScreen'
 import Sidebar from './components/Sidebar'
 import WelcomeScreen from './components/WelcomeScreen'
 import SettingsPanel from './components/SettingsPanel'
-import { streamChat, getProviders, cancelConversation, getConversation, deleteConversation, getActiveStreams, resumeStream, getTaskInstruction, setTaskInstruction, getInstanceInfo, searchWorkspaceFiles } from './services/api'
+import { streamChat, getProviders, cancelConversation, getConversation, deleteConversation, getActiveStreams, resumeStream, getTaskInstruction, setTaskInstruction, getInstanceInfo, searchWorkspaceFiles, forkConversation } from './services/api'
 import { hasCompleteToolBatch, TASK_MARKER_START, TASK_MARKER_END } from './utils/streamUtils'
 import { createSendLock, shouldAcceptStop } from './utils/composerGuard'
 import { addAttachedFile, removeAttachedFile } from './utils/attachedFiles'
@@ -161,6 +161,7 @@ function App() {
   const [showSettings, setShowSettings] = useState(false)
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [forkWarning, setForkWarning] = useState(null)
+  const [forkError, setForkError] = useState(null)
   const messagesEndRef = useRef(null)
   const inputRef = useRef(null)
     const inputValueRef = useRef(inputValue)
@@ -178,6 +179,7 @@ function App() {
   const defaultProviderIdRef = useRef(null)
   const continuationNavigatedRef = useRef(new Set())
   const forkClickRef = useRef({ time: 0, idx: -1 })
+  const forkAttemptRef = useRef(null)
 
   // ── Effects ─────────────────────────────────────────────────────────────
 
@@ -548,7 +550,10 @@ function App() {
     return rawMessages.length
   }, [rawMessages, messages])
 
-  const handleForkConversation = useCallback((frontendMsgIdx, skipWarning = false) => {
+  const handleForkConversation = useCallback(async (frontendMsgIdx, skipWarning = false) => {
+    const expectedMessage = messages[frontendMsgIdx]?.content
+    if (!conversationId || typeof expectedMessage !== 'string' || forkAttemptRef.current?.pending) return
+    setForkError(null)
     const rawIdx = findForkPoint(frontendMsgIdx)
     const CODE_MUTATING = ['run_terminal_command', 'write_file', 'edit_file', 'delete_file']
     const toolsAfterFork = []
@@ -562,26 +567,26 @@ function App() {
       setForkWarning({ frontendMsgIdx, rawIdx, toolsAfterFork })
       return
     }
-    beginConversationView()
-    if (abortControllerRef.current) { abortControllerRef.current.abort(); abortControllerRef.current = null }
-    stashConversationDraft(conversationId)
-    const nextId = newConversationId()
-    syncConversationUrl(nextId, { mode: 'push' })
-    conversationIdRef.current = nextId
-    setConversationId(nextId)
-    setLastRequest(null)
-    setRawMessages(rawMessages.slice(0, rawIdx))
-    setMessages(messages.slice(0, frontendMsgIdx))
-    setIsStreaming(false)
-    setCanContinue(false)
+    const before = messages.slice(0, frontendMsgIdx).filter(message => message.role === 'user').length
+    const viewEpoch = viewEpochRef.current
+    const previous = forkAttemptRef.current
+    const receipt = previous?.viewEpoch === viewEpoch && previous.before === before && previous.expectedMessage === expectedMessage
+      ? previous.receipt
+      : newConversationId()
+    const attempt = { viewEpoch, receipt, before, expectedMessage, pending: true }
+    forkAttemptRef.current = attempt
     setForkWarning(null)
-    setEditedFiles([])
-    setClosedFiles(new Set())
-    setViewMode('main')
-    setInputValue('')
-    setAttachedFiles([])
-    setHistoryRefreshTrigger(prev => prev + 1)
-  }, [rawMessages, messages, conversationId, findForkPoint, beginConversationView, stashConversationDraft])
+    try {
+      const fork = await forkConversation(conversationId, attempt)
+      if (fork.id !== receipt || fork.forked_from_id !== conversationId) throw new Error('Unexpected fork receipt.')
+      forkAttemptRef.current = null
+      setHistoryRefreshTrigger(prev => prev + 1)
+      if (viewEpoch === viewEpochRef.current) await handleLoadConversationRef.current?.(fork.id)
+    } catch (error) {
+      attempt.pending = false
+      if (viewEpoch === viewEpochRef.current) setForkError(error.status === 409 ? 'app.forkChanged' : 'app.forkFailed')
+    }
+  }, [rawMessages, messages, conversationId, findForkPoint])
 
   const handleForkDismiss = useCallback(() => setForkWarning(null), [])
 
@@ -608,6 +613,7 @@ function App() {
     setParentConversationId(null)
     setSubagentChildIds({})
     setForkWarning(null)
+    setForkError(null)
     setHistoryRefreshTrigger(prev => prev + 1)
     const draft = readDraft(draftInputsRef.current.get('__new__'))
     setInputValue(draft.text)
@@ -663,6 +669,7 @@ function App() {
 
   const handleLoadConversation = useCallback(async (targetConversationId, options = {}) => {
     const viewEpoch = beginConversationView()
+    setForkError(null)
     const isCurrentView = () => viewEpoch === viewEpochRef.current
     const sourceId = conversationIdRef.current || conversationId
     const carried = options?.carryPendingSteering ? queuedInputRef.current : null
@@ -972,6 +979,7 @@ function App() {
 
       <main className="main-content">
         <div className="chat-container" ref={chatContainerRef}>
+          {forkError && <p className="conversation-fork-error" role="alert">{t(forkError)}</p>}
           {messages.length === 0 && !urlRestorePending ? (
             <WelcomeScreen onExampleClick={(text) => setInputValue(text)} />
           ) : (
@@ -987,7 +995,7 @@ function App() {
                   onStopTool={handleStopTool}
                   onLoadConversation={handleLoadConversation}
                   subagentChildIds={subagentChildIds}
-                  onForkConversation={handleForkConversation}
+                  onForkConversation={viewMode === 'subagent' ? null : handleForkConversation}
                   onForkDismiss={handleForkDismiss}
                   forkWarning={forkWarning}
                   forkClickRef={forkClickRef}

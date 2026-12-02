@@ -18,6 +18,7 @@ import logging
 from contextlib import suppress
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from hashlib import sha256
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 
@@ -56,7 +57,7 @@ GATEWAY_RESTARTED = "gateway_restarted"
 TURN_WRITE_INTERRUPTED = "turn_write_interrupted"
 CONTINUATION_PENDING = "continuation_pending"
 _PENDING_TURN_ID = "pending_turn_id"
-_PRIVATE_METADATA = frozenset({"accepted_turn_ids", "turn_inputs", "continuation_receipt", "continuation_launch"})
+_PRIVATE_METADATA = frozenset({"accepted_turn_ids", "turn_inputs", "continuation_receipt", "continuation_launch", "fork_request"})
 
 
 @dataclass(frozen=True)
@@ -77,6 +78,10 @@ _PORTABLE_TRACE_PREFIX = "~memory-maintenance~"
 
 class InvalidConversationId(ValueError):
     """An ID that cannot be used as an unambiguous transcript filename."""
+
+
+class ForkConflict(ValueError):
+    """The requested fork can no longer be made from this saved transcript."""
 
 
 def require_conversation_id(value: str) -> str:
@@ -216,6 +221,29 @@ def _extract_title(messages: List[Dict]) -> str:
             title = title[:TITLE_MAX_LENGTH] + "..."
         return title or "Untitled"
     return "Untitled"
+
+
+def _fork_tool_rounds(messages: list[dict]) -> list[dict]:
+    """Keep complete provider tool rounds and remove per-chat input receipts."""
+    result = []
+    index = 0
+    while index < len(messages):
+        message = messages[index]
+        index += 1
+        calls = message.get("tool_calls") if message.get("role") == "assistant" else None
+        if calls:
+            start = index
+            while index < len(messages) and messages[index].get("role") == "tool":
+                index += 1
+            replies = messages[start:index]
+            expected = {call["id"] for call in calls if isinstance(call, dict) and isinstance(call.get("id"), str)}
+            actual = {reply["tool_call_id"] for reply in replies if isinstance(reply.get("tool_call_id"), str)}
+            if (all(expected) and len(expected) == len(calls) == len(replies) and expected == actual):
+                result.extend([message, *replies])
+        elif message.get("role") != "tool":
+            message.pop(TURN_INPUT_RECEIPT, None)
+            result.append(message)
+    return result
 
 
 def _atomic_write_json(path: Path, data: Any) -> None:
@@ -686,6 +714,62 @@ class ConversationStore:
             _atomic_write_json(self._index_path(), updated)
             self._index = updated
 
+    def _publish_transcript(self, conversation_id: str, raw: list[dict], frontend: list[dict], updates: dict) -> None:
+        updated = {**self._index, **updates}
+        raw_path = self._messages_path(conversation_id)
+        frontend_path = self._frontend_messages_path(conversation_id)
+        try:
+            _atomic_write_json(raw_path, raw)
+            _atomic_write_json(frontend_path, frontend)
+            _atomic_write_json(self._index_path(), updated)
+        except OSError:
+            for path in (raw_path, frontend_path):
+                with suppress(OSError):
+                    path.unlink(missing_ok=True)
+            raise
+        self._index = updated
+
+    def fork_conversation(self, source_id: str, *, fork_id: str, workspace: str,
+                          before_user_message: int | None, expected_message: str | None) -> str:
+        """Publish an independent, inactive chat with a stored transcript prefix."""
+        request = sha256(json.dumps([source_id, workspace, before_user_message, expected_message]).encode()).hexdigest()
+        with self._lock:
+            if (existing := self._index.get(fork_id)) is not None:
+                if existing.get("fork_request") != request:
+                    raise ForkConflict("This fork receipt belongs to a different request.")
+                return fork_id
+            source = self._index.get(source_id)
+            task = self.tasks.get(source_id)
+            if (not source or source.get("type") != "user_chat" or source.get("parent_id")
+                    or (task is not None and task.workspace != workspace)):
+                raise KeyError(source_id)
+            if source.get("status") in {"running", CONTINUATION_PENDING}:
+                raise ForkConflict("Wait for the current turn to finish before forking this chat.")
+            raw = [row for row in self.get_messages(source_id) if isinstance(row, dict)]
+            frontend = [row for row in self.get_frontend_messages(source_id) if isinstance(row, dict)]
+            if not frontend:
+                frontend = [user_message_for_frontend(row.get("content")) if row.get("role") == "user" else row.copy()
+                            for row in raw if row.get("role") == "user"
+                            or (row.get("role") == "assistant" and not row.get("tool_calls"))]
+            if before_user_message is not None:
+                raw_users = [i for i, row in enumerate(raw) if row.get("role") == "user"]
+                visible_users = [i for i, row in enumerate(frontend) if row.get("role") == "user"]
+                if not 0 <= before_user_message < min(len(raw_users), len(visible_users)):
+                    raise ForkConflict("This user message is no longer available. Reload the chat and try again.")
+                raw_boundary, visible_boundary = raw_users[before_user_message], visible_users[before_user_message]
+                visible = user_message_for_frontend(raw[raw_boundary].get("content"))["content"]
+                if visible != expected_message or frontend[visible_boundary].get("content") != expected_message:
+                    raise ForkConflict("The selected message changed. Reload the chat and try again.")
+                raw, frontend = raw[:raw_boundary], frontend[:visible_boundary]
+            raw = _fork_tool_rounds(raw)
+            now = datetime.now(timezone.utc).isoformat()
+            successor = {"id": fork_id, "type": "user_chat", "parent_id": None, "session_id": None,
+                         "status": "completed", "provider_id": source.get("provider_id"),
+                         "title": _extract_title(raw), "created_at": now, "updated_at": now,
+                         "forked_from_id": source_id, "fork_request": request}
+            self._publish_transcript(fork_id, raw, sanitize_frontend_messages(frontend), {fork_id: successor})
+            return fork_id
+
     def publish_continuation(
         self, source_id: str, *, source_turn_id: str | None, receipt: str, workspace: str,
         prompt: str, provider: str | None, options: dict, goal: GoalContinuation | None = None,
@@ -732,19 +816,8 @@ class ConversationStore:
                         "continuation_receipt": receipt, "updated_at": now}
             if inputs:
                 previous["turn_inputs"] = self._released_turn_inputs(source.get("turn_inputs", {}), inputs)
-            updated = {**self._index, source_id: previous, successor_id: successor}
-            raw_path = self._messages_path(successor_id)
-            frontend_path = self._frontend_messages_path(successor_id)
-            try:
-                _atomic_write_json(raw_path, seed)
-                _atomic_write_json(frontend_path, [user_message_for_frontend(row["content"]) for row in seed])
-                _atomic_write_json(self._index_path(), updated)
-            except OSError:
-                for path in (raw_path, frontend_path):
-                    with suppress(OSError):
-                        path.unlink(missing_ok=True)
-                raise
-            self._index = updated
+            self._publish_transcript(successor_id, seed, [user_message_for_frontend(row["content"]) for row in seed],
+                                     {source_id: previous, successor_id: successor})
             return successor_id
 
     def _pending_launch(self, conversation_id: str, workspace: str) -> dict | None:

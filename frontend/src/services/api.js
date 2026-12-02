@@ -403,6 +403,13 @@ export function searchSavedHistory(query, signal) {
   return goalResponse(`/history/search?${new URLSearchParams({ q: query })}`, { signal })
 }
 
+export function forkConversation(conversationId, { receipt, before, expectedMessage }) {
+  return goalResponse(`/conversations/${encodeURIComponent(conversationId)}/fork`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ receipt, before_user_message: before, expected_message: expectedMessage }),
+  })
+}
+
 export async function submitTaskSteering(conversationId, { receipt, message, attachedFiles }) {
   const response = await fetch(`${API_BASE}/conversations/${encodeURIComponent(conversationId)}/task/steering`, {
     method: 'POST',
