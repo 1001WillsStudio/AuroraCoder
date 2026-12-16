@@ -289,6 +289,11 @@ class ConversationStore:
             if not isinstance(loaded, dict):
                 raise ValueError(f"index is a {type(loaded).__name__}, expected object")
             self._index = loaded
+            # Older rebuilds guessed that every unknown transcript was a user
+            # chat. Keep direct access, without exposing those guesses to tools.
+            for row in self._index.values():
+                if isinstance(row, dict) and row.get("recovered") and row.get("type") == "user_chat":
+                    row["type"] = "unclassified"
             return
         except (json.JSONDecodeError, OSError, ValueError) as e:
             # A crash (e.g. unexpected power loss) can leave index.json filled
@@ -328,8 +333,8 @@ class ConversationStore:
         """Reconstruct index metadata by scanning surviving message files.
 
         Type and parent/child relationships are not stored in the message
-        files. Only memory maintenance has a recognizable ID. Others default
-        to user chats. All recovered entries are marked completed and recovered.
+        files. Only memory maintenance has a recognizable ID. Keep other
+        transcripts unclassified until their ownership can be established.
         """
         index: Dict[str, Dict] = {}
         try:
@@ -431,7 +436,7 @@ class ConversationStore:
             "id": cid,
             "parent_id": None,
             "session_id": None,
-            "type": "memory_maintenance" if _MEMORY_TRACE_ID.fullmatch(cid) else "user_chat",
+            "type": "memory_maintenance" if _MEMORY_TRACE_ID.fullmatch(cid) else "unclassified",
             "status": "completed",
             "provider_id": None,
             "created_at": created,
@@ -684,6 +689,11 @@ class ConversationStore:
                 latest = next_id
                 current = self._index[next_id]
             return latest
+
+    def parent_id(self, conversation_id: str) -> Optional[str]:
+        """Read the parent link without loading a potentially large transcript."""
+        with self._lock:
+            return self._index.get(conversation_id, {}).get("parent_id")
 
     def get_conversation(self, conversation_id: str) -> Dict[str, Any]:
         """Return metadata **and** messages for a single conversation."""

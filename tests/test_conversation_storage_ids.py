@@ -27,6 +27,21 @@ def test_legacy_safe_id_round_trips_and_case_alias_is_rejected(tmp_path):
     assert reloaded.get_messages(cid)[0]["content"] == "Retain this turn"
 
 
+@pytest.mark.parametrize("legacy_rebuild", [True, False])
+def test_recovery_cannot_turn_private_work_into_searchable_user_history(tmp_path, legacy_rebuild):
+    store = ConversationStore(tmp_path)
+    cid = store.create_conversation(conv_type="subagent", parent_id="parent")
+    store.save_messages(cid, [{"role": "user", "content": "private working notes"}])
+    if legacy_rebuild:
+        store._index[cid].update(type="user_chat", parent_id=None, recovered=True)
+        store._save_index()
+    else:
+        (tmp_path / "index.json").write_text("{", encoding="utf-8")
+    reopened = ConversationStore(tmp_path)
+    assert not reopened.list_conversations(conv_type="user_chat")
+    assert reopened.get_conversation(cid)["messages"][0]["content"] == "private working notes"
+
+
 def test_memory_trace_id_survives_portable_storage_and_index_recovery(tmp_path):
     cid = "memory-maintenance:consolidation:maint-consolidation-012345abcd"
     messages = [{"role": "user", "content": "Retain the maintenance trace"}]
@@ -57,6 +72,9 @@ def test_requests_report_invalid_conversation_id_without_starting_backend(tmp_pa
     store = ConversationStore(tmp_path)
     monkeypatch.setattr(routes, "store", store)
     client = TestClient(app)
+    assert client.post("/api/chat", json=[]).status_code == 400
+    assert client.post("/api/chat", content=b"{").status_code == 400
+    assert client.post("/api/chat", json={"parent_id": ["invalid"]}).status_code == 400
     assert client.post("/api/chat", json={"conversation_id": 170, "message": "Test"}).status_code == 400
     assert client.put("/api/conversations/index", json={"messages": []}).status_code == 400
     assert store.list_conversations() == []

@@ -203,7 +203,12 @@ async def proxy_chat(
     can disconnect and reconnect without losing the stream.
     """
     t0 = time.perf_counter()
-    body = await request.json()
+    try:
+        body = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid chat request JSON.") from exc
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="A chat request must be a JSON object.")
     body.pop("task_state", None)
     body.pop("task_token", None)
     body.pop("message_source", None)
@@ -247,9 +252,22 @@ async def proxy_chat(
             await asyncio.gather(disconnect, return_exceptions=True)
 
 
+def _require_task_workspace(conversation_id: str) -> None:
+    """Check task ownership before changing a conversation or a child of it."""
+    seen = set()
+    cid = conversation_id
+    while isinstance(cid, str) and cid and cid not in seen:
+        seen.add(cid)
+        task = store.tasks.get(cid)
+        if task is not None and task.workspace != task_workspace():
+            raise HTTPException(status_code=409, detail="Reopen the task in its original workspace.")
+        cid = store.parent_id(cid)
+
+
 async def _start_chat_turn(request: Request, body: dict, t0: float, t1: float, *, turn_id: str | None,
                            after_current_turn: bool = False):
     conversation_id = body["conversation_id"]
+    _require_task_workspace(conversation_id)
     cid_tag = conversation_id[:8]
     if conversation_id not in active_streams:
         store.recover_turn_write(conversation_id)
@@ -291,6 +309,8 @@ async def _start_chat_turn(request: Request, body: dict, t0: float, t1: float, *
     # does not exist in the index yet.
     conv_type = body.pop("conv_type", "user_chat")
     parent_id = body.pop("parent_id", None)
+    if parent_id is not None:
+        _require_task_workspace(require_conversation_id(parent_id))
     tool_call_id = body.pop("tool_call_id", None)
 
     # Subagent inherits parent's provider by default
@@ -517,6 +537,7 @@ async def cancel_conversation_stream(conversation_id: str):
     """
     task_cid = None
     async with _turn_admission_lock(conversation_id):
+        _require_task_workspace(conversation_id)
         task = store.tasks.get(conversation_id)
         stream = active_streams.get(conversation_id)
         if task and task.status == "active" and (not stream or stream.task_active):
@@ -561,6 +582,7 @@ class TaskSteeringSubmission(BaseModel):
 @app.post("/api/conversations/{conversation_id}/task/steering", status_code=202)
 async def submit_task_steering(conversation_id: str, submission: TaskSteeringSubmission):
     conversation_id = require_conversation_id(conversation_id)
+    _require_task_workspace(conversation_id)
     tasks = store.tasks.list_for_conversation(conversation_id)
     receipt = str(submission.receipt)
     if store.has_turn_input(conversation_id, receipt) or any(
@@ -714,6 +736,7 @@ async def save_task_checkpoint(conversation_id: str, progress: TaskCheckpointUpd
 
 
 def _task_for_conversation(conversation_id: str):
+    _require_task_workspace(conversation_id)
     task = store.tasks.get(conversation_id)
     if task and task.status == "active" and task.conversation_id not in active_streams:
         return pause_task(conversation_id, "interrupted")
@@ -1240,6 +1263,12 @@ async def health():
 @app.put("/api/conversations/{conversation_id}")
 async def save_conversation(conversation_id: str, body: ConversationSave):
     """Create or overwrite a conversation (full replacement)."""
+    if body.parent_id is not None:
+        _require_task_workspace(require_conversation_id(body.parent_id))
+    _require_task_workspace(conversation_id)
+    owner = active_streams.get(conversation_id)
+    if owner is not None and not owner.finished:
+        raise HTTPException(status_code=409, detail="A running turn owns this conversation.")
     store.create_conversation(
         conversation_id=conversation_id,
         parent_id=body.parent_id,
@@ -1305,6 +1334,9 @@ async def delete_conversation(conversation_id: str):
         subtree = store.ids_in_subtree(conversation_id)
     except KeyError:
         raise HTTPException(status_code=404, detail="Conversation not found")
+    # Validate the whole subtree before cancelling any of its streams.
+    for cid in subtree:
+        _require_task_workspace(cid)
     for cid in subtree:
         task = store.tasks.get(cid)
         if task and task.conversation_id == cid:

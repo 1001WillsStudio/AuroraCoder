@@ -70,3 +70,19 @@ class WorkspaceMutationTest(unittest.TestCase):
         self.assertIn("Successfully deleted", self.files.delete_file("internal-link.txt"))
         self.assertFalse(internal_link.exists())
         self.assertTrue(internal.is_file())
+
+    def test_unlink_checks_both_link_location_and_target(self):
+        target = self.root / "target"
+        target.mkdir()
+        external = self.parent / "outside-link"
+        internal = self.root / "inside-link"
+        try:
+            external.symlink_to(target, target_is_directory=True)
+            internal.symlink_to(target, target_is_directory=True)
+        except OSError:
+            self.skipTest("symbolic links are not available")
+        self.assertIn("outside the workspace", self.files.delete_file(str(external)))
+        self.assertTrue(external.is_symlink())
+        self.assertIn("Successfully deleted", self.files.delete_file(str(internal)))
+        self.assertFalse(internal.is_symlink())
+        self.assertTrue(target.is_dir())

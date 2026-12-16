@@ -147,7 +147,7 @@ def _check_same_file_edit_guard(
         # runs before the tool-execution try boundary).
         return None
     target = args.get("file") if isinstance(args, dict) else None
-    if not target:
+    if not isinstance(target, str) or not target:
         return None
     if target in files_edited_this_turn:
         return (f"Error: '{target}' was already edited earlier in this turn. "
