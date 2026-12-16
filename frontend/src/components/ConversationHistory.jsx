@@ -158,12 +158,12 @@ function HistoryDrawer({ conversations, activeIds, currentConversationId, onSele
     const controller = new AbortController()
     const timer = setTimeout(async () => {
       try {
-        const { matches } = await searchSavedHistory(phrase, controller.signal)
+        const { matches, keywords } = await searchSavedHistory(phrase, controller.signal)
         const sources = (Array.isArray(matches) ? matches : []).flatMap(match => {
           const href = historySourcePath(match)
           return href ? [{ ...match, href }] : []
         })
-        if (!controller.signal.aborted) setSearchResult({ phrase, sources })
+        if (!controller.signal.aborted) setSearchResult({ phrase, sources, keywords })
       } catch {
         if (!controller.signal.aborted) setSearchResult({ phrase, sources: [], failed: true })
       }
@@ -231,6 +231,9 @@ function HistoryDrawer({ conversations, activeIds, currentConversationId, onSele
       <div className="history-drawer-list">
         {phrase && !result && <div role="status" className="history-drawer-empty">{t('history.searchingMessages')}</div>}
         {result?.failed && <div role="status" className="history-drawer-empty">{t('history.messageSearchUnavailable')}</div>}
+        {result?.keywords && result.sources.length > 0 && (
+          <div role="status" className="history-drawer-empty">{t('history.keywordMatches')}</div>
+        )}
         {result?.sources.map(source => (
           <a key={source.href} href={source.href} className="history-drawer-item history-message-result">
             <span className="history-drawer-item-body">

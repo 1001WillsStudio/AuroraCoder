@@ -118,6 +118,10 @@ Use **All history** to search the text of saved chats. You can also ask the agen
 
 On a saved chat, the branch button next to a later user message opens a new chat with the preceding transcript. The branch has its own chat ID and shares the current workspace files.
 
+History search tries the exact phrase first. If a single-line query contains several words and has no exact match, the desktop looks for messages containing all the keywords. Multiline logs keep their literal line breaks. The agent can browse earlier user messages and assistant answers with `read_conversation_page` and verify a specific passage with `read_conversation`. Search results exclude reasoning, subagent transcripts and raw tool output.
+
+**Conversation context compaction** in Settings defaults to Balanced. It shortens older tool results sent to the model while preserving originals in saved chats and forks. For completed commands with a truncated preview and a log of at most 2,000,000 bytes, the chat also retains the full terminal output. Use `read_current_tool_result` to page through omitted output in the current chat. After a Goal handoff, use `list_task_results` and `read_original_tool_result` to recover a referenced result from an earlier chat.
+
 ---
 
 ## 🧠 Key Innovations

@@ -24,15 +24,15 @@ from pathlib import Path
 from typing import Annotated, Optional, Dict, Any, List, Literal
 
 import httpx
-from fastapi import FastAPI, HTTPException, Request, UploadFile, File, Form, Header, Query
-from fastapi.responses import JSONResponse, StreamingResponse, FileResponse
+from fastapi import HTTPException, Request, UploadFile, File, Form, Header, Query
+from fastapi.responses import StreamingResponse, FileResponse
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from src import opencode_go
 from src.config import WORKSPACE_DIR
 from src.code_sandbox import shell, WORKSPACE
-from src.history_reference import HistoryBatch, HistoryList, HistoryReference, HistorySearch
+from src.history_reference import HistoryBatch, HistoryList, HistoryPage, HistoryReference, HistorySearch
 from src.message_provenance import TURN_INPUT_RECEIPT
 
 try:
@@ -47,7 +47,10 @@ from gateway.conversation_store import (
 from gateway.goal_activity import page_goal_activity
 from gateway.goal_directory import page_goals
 from gateway.goal_results import list_goal_results, read_goal_result
-from gateway.history_sources import HistoryChanged, HistoryUnavailable, list_history, read_history, search_history, visible_chat
+from gateway.history_sources import (
+    HistoryChanged, HistoryUnavailable, list_history, read_history, read_history_batch, read_history_page,
+    search_history, visible_chat,
+)
 from gateway.task_checklist import TaskChecklist, TaskConflict, labelled_acceptance
 from src.task_checklist import TaskCheckpointUpdate, TaskEdit, TaskReopen, TaskRequestSlice, TaskResume, TaskStart
 from src.goal_result import GoalResultList, GoalResultRead
@@ -89,6 +92,7 @@ from gateway.streaming import (
     _proxy_backend_stream,
     _subscriber_sse,
     _format_sse,
+    desktop_messages,
     _snapshotted_tool_calls,
     pause_task,
     start_task_segment,
@@ -626,7 +630,7 @@ async def cancel_conversation_stream(conversation_id: str):
     return {
         "cancelled": conversation_id,
         **({"task_conversation_id": task_cid} if task_cid else {}),
-        "raw_messages": raw_messages,
+        "raw_messages": desktop_messages(raw_messages),
         "frontend_messages": frontend_messages,
     }
 
@@ -660,33 +664,38 @@ def _history_lookup(operation, *args):
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
+async def _turn_history(operation, conversation_id: str, request: Request, body) -> dict:
+    """Recheck the live credential and workspace after potentially slow disk reads."""
+    workspace = _history_workspace(conversation_id, request)
+    result = await asyncio.to_thread(_history_lookup, operation, store, conversation_id, workspace, body)
+    if _history_workspace(conversation_id, request) != workspace:
+        raise HTTPException(status_code=409, detail="The workspace changed while reading history.")
+    return result
+
+
 @app.post("/internal/chat-history/{conversation_id}/list")
 async def list_chat_history(conversation_id: str, body: HistoryList, request: Request):
-    workspace = _history_workspace(conversation_id, request)
-    return _history_lookup(list_history, store, conversation_id, workspace, body)
+    return await _turn_history(list_history, conversation_id, request, body)
 
 
 @app.post("/internal/chat-history/{conversation_id}/search")
 async def search_chat_history(conversation_id: str, body: HistorySearch, request: Request):
-    workspace = _history_workspace(conversation_id, request)
-    result = await asyncio.to_thread(search_history, store, conversation_id, workspace, body)
-    if _history_workspace(conversation_id, request) != workspace:
-        raise HTTPException(status_code=409, detail="The workspace changed during the search.")
-    return result
+    return await _turn_history(search_history, conversation_id, request, body)
+
+
+@app.post("/internal/chat-history/{conversation_id}/page")
+async def page_chat_history(conversation_id: str, body: HistoryPage, request: Request):
+    return await _turn_history(read_history_page, conversation_id, request, body)
 
 
 @app.post("/internal/chat-history/{conversation_id}/read")
 async def read_chat_history(conversation_id: str, body: HistoryReference, request: Request):
-    workspace = _history_workspace(conversation_id, request)
-    return _history_lookup(read_history, store, conversation_id, workspace, body, {})
+    return await _turn_history(read_history, conversation_id, request, body)
 
 
 @app.post("/internal/chat-history/{conversation_id}/batch")
 async def batch_chat_history(conversation_id: str, body: HistoryBatch, request: Request):
-    workspace = _history_workspace(conversation_id, request)
-    transcripts = {}
-    return {"messages": [_history_lookup(read_history, store, conversation_id, workspace, reference, transcripts)
-                         for reference in body.references]}
+    return await _turn_history(read_history_batch, conversation_id, request, body)
 
 
 def _goal_for_results(conversation_id: str, request: Request) -> TaskChecklist:
@@ -705,7 +714,11 @@ async def list_task_results(conversation_id: str, body: GoalResultList, request:
 
 @app.post("/internal/task-results/{conversation_id}/read")
 async def read_task_result(conversation_id: str, body: GoalResultRead, request: Request):
-    return _history_lookup(read_goal_result, store, _goal_for_results(conversation_id, request), body)
+    task = _goal_for_results(conversation_id, request)
+    result = await asyncio.to_thread(_history_lookup, read_goal_result, store, task, body)
+    if _goal_for_results(conversation_id, request).id != task.id:
+        raise HTTPException(status_code=409, detail="The active Goal changed while reading evidence.")
+    return result
 
 
 @app.get("/api/history/source")
@@ -718,16 +731,21 @@ async def read_history_source(
 ):
     reference = HistoryReference(conversation_id=conversation_id, index=index, anchor=anchor,
                                  offset=offset, max_chars=max_chars)
-    return _history_lookup(read_history, store, None, task_workspace(), reference, {})
+    workspace = task_workspace()
+    result = await asyncio.to_thread(_history_lookup, read_history, store, None, workspace, reference)
+    if task_workspace() != workspace:
+        raise HTTPException(status_code=409, detail="The workspace changed while reading history.")
+    return result
 
 
 @app.get("/api/history/search")
 async def search_saved_history(
     q: Annotated[str, Query(min_length=1, max_length=250)],
     limit: Annotated[int, Query(ge=1, le=24)] = 12,
+    match: Literal["exact", "keywords"] = "exact",
 ):
     workspace = task_workspace()
-    result = await asyncio.to_thread(search_history, store, None, workspace, HistorySearch(query=q, limit=limit))
+    result = await asyncio.to_thread(search_history, store, None, workspace, HistorySearch(query=q, limit=limit, match=match))
     if task_workspace() != workspace:
         raise HTTPException(status_code=409, detail="The workspace changed during the search.")
     return result

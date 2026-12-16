@@ -23,6 +23,7 @@ from weakref import WeakValueDictionary
 import httpx
 
 from src.backend_access import backend_auth_headers
+from src.tool_evidence import CONTEXT_CUT, TERMINAL_EVIDENCE
 from src.config import WORKSPACE_DIR, MAX_FILE_READ_SIZE, CONTINUATION_TOOL_RESULT
 from src.workspace_paths import WorkspacePathError, resolve_under_workspace
 from src.message_provenance import HANDOFF_PREFIX, TASK_RESUME_SOURCE, TURN_INPUT_RECEIPT
@@ -355,7 +356,21 @@ async def _cancel_active_stream(conversation_id: str) -> None:
 # SSE Helpers
 # ============================================================================
 
+def desktop_messages(messages: list) -> list:
+    """Keep saved evidence on the gateway instead of resending it on every delta."""
+    return [
+        {k: v for k, v in row.items() if k not in (TERMINAL_EVIDENCE, CONTEXT_CUT)}
+        if isinstance(row, dict) and (TERMINAL_EVIDENCE in row or CONTEXT_CUT in row) else row
+        for row in messages
+    ]
+
+
 def _format_sse(event_type: str, data: Any) -> str:
+    if isinstance(data, dict):
+        data = data.copy()
+        for field in ("raw_messages", "messages"):
+            if isinstance(data.get(field), list):
+                data[field] = desktop_messages(data[field])
     return f"event: {event_type}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 

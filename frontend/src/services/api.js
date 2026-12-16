@@ -411,8 +411,13 @@ export function readHistorySource(reference, signal) {
   return goalResponse(`/history/source?${params}`, { signal })
 }
 
-export function searchSavedHistory(query, signal) {
-  return goalResponse(`/history/search?${new URLSearchParams({ q: query })}`, { signal })
+export async function searchSavedHistory(query, signal) {
+  const params = new URLSearchParams({ q: query })
+  const exact = await goalResponse(`/history/search?${params}`, { signal })
+  if (exact.matches?.length || signal?.aborted || /[\r\n]/.test(query) || !/\S\s+\S/.test(query)) return exact
+  params.set('match', 'keywords')
+  const related = await goalResponse(`/history/search?${params}`, { signal })
+  return { ...related, keywords: true }
 }
 
 export function forkConversation(conversationId, { receipt, before, expectedMessage }) {

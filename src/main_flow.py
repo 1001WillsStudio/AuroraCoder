@@ -50,6 +50,7 @@ from .provider_context_errors import is_context_limit_error
 register(CodeInterpreterPanel())
 register(ToolStorePanel())
 register(MemoryPanel())
+from .tool_evidence import READ_RESULT_SCHEMA, compact_provider_view, has_evidence, load_mode
 from .tool_executor import execute_tool_calls
 from .training_log import record_api_call, load_save_training_flag
 
@@ -253,6 +254,7 @@ def generate_chat_responses_stream_native(
     save_training = load_save_training_flag()
     retrying_empty_reply = False
     goal_checkpoint_reminded = False
+    compaction_mode = load_mode() if conversation_id and tools_override is None else "off"
 
     while iteration_count < max_iterations:
         if stopped():
@@ -270,6 +272,15 @@ def generate_chat_responses_stream_native(
         )
         
         api_messages = messages_for_provider(messages)
+        # Preserve Goal checkpoint and rollover decisions based on provider usage.
+        # Only the outgoing message copy is abbreviated.
+        if not starting_goal and tools_override is None and conversation_id:
+            compact_provider_view(
+                messages, api_messages, compaction_mode, context_window, api_max_tokens, known_window=bool(_ctx),
+            )
+            if has_evidence(messages):
+                tools_for_iteration = [*tools_for_iteration, READ_RESULT_SCHEMA]
+
         remind_goal_checkpoint = False
         if task_tools and tools_override is None:
             task_schemas = task_tools.schemas()

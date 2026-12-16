@@ -1,5 +1,7 @@
 """Shared contracts for bounded, exact reads of prior user conversations."""
 
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -13,6 +15,7 @@ class HistorySearch(BaseModel):
     model_config = ConfigDict(extra="forbid")
     query: str = Field(min_length=1, max_length=250)
     limit: int = Field(default=8, ge=1, le=24, strict=True)
+    match: Literal["exact", "keywords"] = "exact"
 
 
 class HistoryAnchor(BaseModel):
@@ -20,6 +23,13 @@ class HistoryAnchor(BaseModel):
     conversation_id: str = Field(min_length=1, max_length=128)
     index: int = Field(ge=0, strict=True)
     anchor: str = Field(pattern=r"^msg1:[a-f0-9]{32}$")
+
+
+class HistoryPage(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    conversation_id: str = Field(min_length=1, max_length=128)
+    after: HistoryAnchor | None = None
+    limit: int = Field(default=6, ge=1, le=10, strict=True)
 
 
 class HistoryReference(HistoryAnchor):
@@ -35,7 +45,11 @@ class HistoryBatch(BaseModel):
 HISTORY_REQUESTS = {
     "list_conversations": ("list", HistoryList, "List recent saved conversations with their IDs and titles."),
     "search_conversations": ("search", HistorySearch,
-                             "Find exact phrases in earlier user chats. Copy the conversation_id, index, and anchor from a hit."),
+                             "Find exact phrases in earlier user chats or use match=keywords for separated terms. "
+                             "Copy the conversation_id, index, and anchor from a hit."),
+    "read_conversation_page": ("page", HistoryPage,
+                               "Browse visible messages by conversation_id from list_conversations. "
+                               "Use next_after as after for more, or read_conversation for an exact message."),
     "read_conversation": ("read", HistoryReference,
                           "Read the exact visible message from a search hit. Use its next_offset to read a longer message."),
     "read_conversation_batch": ("batch", HistoryBatch,

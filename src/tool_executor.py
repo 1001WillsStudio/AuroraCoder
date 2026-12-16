@@ -6,11 +6,14 @@ same-turn edit guards.  Separated from main_flow.py to keep the agent
 loop focused.
 """
 
+import contextvars
+from functools import partial
 import json
 import os
 from typing import Callable, Dict, List, Optional, Tuple
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
+from .tool_evidence import READ_RESULT, read_result, tool_message
 from .tool_definitions import execute_tool_call, PARALLEL_SAFE_TOOLS
 from .code_tools.panel_manager import triggered_by
 from .task_checklist import TASK_TOOL_NAMES
@@ -191,6 +194,14 @@ def execute_tool_calls(
         name = call["function"]["name"]
         if not allowed(name):
             return call, name, f"Error: tool '{name}' is not available in this session."
+        if name == READ_RESULT:
+            try:
+                arguments = json.loads(call["function"]["arguments"])
+                if not isinstance(arguments, dict):
+                    raise ValueError("expected an argument object")
+                return call, name, read_result(messages, arguments)
+            except (TypeError, ValueError):
+                return call, name, "Error: invalid tool result read arguments."
         if name in TASK_TOOL_NAMES:
             return _execute_single_tool(call, conversation_id, task_tool_handler)
         return _execute_single_tool(call, conversation_id)
@@ -205,9 +216,16 @@ def execute_tool_calls(
         if stopped():
             break
         if is_safe and len(batch) > 1:
-            pending = {_get_executor().submit(run_tool, tc) for tc in batch}
-            # Collect results keyed by tool_call id to preserve original order
-            results_by_id = {}
+            # Providers may reuse an ID. Track each call by position and keep
+            # late workers from rewriting a transcript after cancellation.
+            executor = _get_executor()
+            futures = {}
+            for position, tc in enumerate(batch):
+                call = {**tc, "function": tc["function"].copy()}
+                future = executor.submit(partial(contextvars.copy_context().run, run_tool), call)
+                futures[future] = position
+            pending = set(futures)
+            results = {}
             while pending:
                 done, pending = wait(
                     pending, timeout=0.05 if stop_requested is not None else None,
@@ -221,18 +239,14 @@ def execute_tool_calls(
                 for future in done:
                     outcome = future.result()
                     if outcome is not None:
-                        results_by_id[outcome[0]["id"]] = outcome
-            # Append in original batch order
-            for tc in batch:
-                outcome = results_by_id.get(tc["id"])
+                        results[futures[future]] = outcome
+            for position, tc in enumerate(batch):
+                outcome = results.get(position)
                 if outcome is None:
                     continue
                 tc_out, tool_name, result = outcome
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": tc_out["id"],
-                    "content": result
-                })
+                tc["function"]["arguments"] = tc_out["function"]["arguments"]
+                messages.append(tool_message(tc_out["id"], result))
                 _mark(tool_name)
         else:
             for tc in batch:
@@ -243,22 +257,14 @@ def execute_tool_calls(
                     guard_err = _check_same_file_edit_guard(tc, files_edited_this_turn)
                 if guard_err:
                     tool_name = tc["function"]["name"]
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": tc["id"],
-                        "content": guard_err
-                    })
+                    messages.append(tool_message(tc["id"], guard_err))
                     _mark(tool_name)
                     continue
                 outcome = run_tool(tc)
                 if outcome is None:
                     break
                 tc_out, tool_name, result = outcome
-                messages.append({
-                    "role": "tool",
-                    "tool_call_id": tc_out["id"],
-                    "content": result
-                })
+                messages.append(tool_message(tc_out["id"], result))
                 _mark(tool_name)
 
     return triggered

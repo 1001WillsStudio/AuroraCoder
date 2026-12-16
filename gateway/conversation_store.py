@@ -24,6 +24,7 @@ from typing import Optional, List, Dict, Any, TYPE_CHECKING
 
 from src.message_provenance import TASK_RESUME_SOURCE, TURN_INPUT_RECEIPT
 from src.task_checklist import TaskResume
+from gateway.history_sources import VisibleHistoryCache
 from gateway.attached_files import (
     ATTACHED_FILES_START,
     apply_attached_files,
@@ -291,6 +292,10 @@ def _atomic_write_json(path: Path, data: Any) -> None:
         raise
 
 
+def _message_file_signature(st: os.stat_result) -> tuple:
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
 class ConversationStore:
     """
     Thread-safe, file-backed conversation store.
@@ -308,6 +313,7 @@ class ConversationStore:
         self._dir = storage_dir or DEFAULT_STORAGE_DIR
         self._dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
+        self.visible_history = VisibleHistoryCache()
         self._index: Dict[str, Dict] = {}
         self._load_index()
         self.tasks = TaskChecklistStore(self._dir / "tasks", _atomic_write_json, self.get_messages)
@@ -1038,15 +1044,29 @@ class ConversationStore:
         return messages
 
     def _read_messages(self, conversation_id: str) -> List[Dict]:
-        path = self._messages_path(conversation_id)
-        if not path.exists():
-            return []
+        return self.read_messages_snapshot(conversation_id)[1]
+
+    def messages_signature(self, conversation_id: str) -> tuple | None:
         try:
-            with open(path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except (json.JSONDecodeError, OSError) as e:
+            return _message_file_signature(self._messages_path(conversation_id).stat())
+        except OSError:
+            return None
+
+    def read_messages_snapshot(self, conversation_id: str) -> tuple[tuple | None, List[Dict]]:
+        """Identify the file actually read, even if a writer replaces it concurrently."""
+        path = self._messages_path(conversation_id)
+        try:
+            with path.open("rb") as f:
+                signature = _message_file_signature(os.fstat(f.fileno()))
+                messages = json.load(f)
+            if not isinstance(messages, list):
+                raise ValueError("Expected a message list")
+            return signature, messages
+        except FileNotFoundError:
+            return None, []
+        except (ValueError, OSError) as e:
             logger.error(f"Failed to read messages for {conversation_id}: {e}")
-            return []
+            return None, []
 
     def list_conversations(
         self,

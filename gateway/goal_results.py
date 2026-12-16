@@ -5,6 +5,7 @@ import json
 from typing import TYPE_CHECKING, get_args
 
 from gateway.history_sources import HistoryChanged, HistoryUnavailable
+from src.tool_evidence import TERMINAL_EVIDENCE
 from src.goal_result import GoalResultAnchor, GoalResultList, GoalResultRead, GoalResultTool, MAX_GOAL_RESULTS
 
 if TYPE_CHECKING:
@@ -34,6 +35,13 @@ def _results(messages: list[dict], prior_tool_ids: set[str]) -> dict[str, tuple[
             call_id = message.get("tool_call_id")
             if isinstance(call_id, str) and calls.get(call_id):
                 content = message.get("content")
+                # A completed command can have a short preview and a separate
+                # saved stdout. Bind the Goal anchor to the original output.
+                evidence = message.get(TERMINAL_EVIDENCE)
+                if (calls[call_id] == "run_terminal_command" and isinstance(evidence, str) and evidence
+                        and isinstance(content, str)):
+                    prefix, marker, _ = content.partition("STDOUT:\n")
+                    content = prefix + marker + evidence if marker else evidence
                 outputs[call_id] = content if isinstance(content, str) and call_id not in outputs else None
     return {call_id: (calls[call_id], content) for call_id, content in outputs.items()
             if calls.get(call_id) and content}

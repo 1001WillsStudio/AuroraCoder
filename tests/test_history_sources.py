@@ -126,7 +126,8 @@ def test_history_tools_only_advertise_in_a_gateway_bound_user_turn():
     ordinary = AgentTaskTools("fixture", "fixture-token", None, accept_turn_inputs=True)
     detached = AgentTaskTools("fixture", "fixture-token", None)
     names = {rule["function"]["name"] for rule in ordinary.schemas()}
-    assert {"search_conversations", "read_conversation", "read_conversation_batch", "list_conversations"} <= names
+    assert {"search_conversations", "read_conversation", "read_conversation_page",
+            "read_conversation_batch", "list_conversations"} <= names
     assert {rule["function"]["name"] for rule in detached.schemas()} == {"start_task"}
     assert "unavailable" in detached.call("search_conversations", {"query": "fixture"})
 
