@@ -221,7 +221,12 @@ async def proxy_chat(
     can disconnect and reconnect without losing the stream.
     """
     t0 = time.perf_counter()
-    body = await request.json()
+    try:
+        body = await request.json()
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid chat request JSON.") from exc
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="A chat request must be a JSON object.")
     body.pop("task_state", None)
     body.pop("task_token", None)
     body.pop("message_source", None)
@@ -271,9 +276,26 @@ def _reject_waiting_successor(metadata: dict) -> None:
         raise HTTPException(status_code=409, detail={"code": "continuation_pending", "conversation_id": successor})
 
 
+def _require_write_workspace(conversation_id: str, workspace: str) -> None:
+    """Include child chats and older records whose scope lives on a Goal or pending launch."""
+    seen = set()
+    cid = conversation_id
+    while cid and cid not in seen:
+        seen.add(cid)
+        task = store.tasks.get(cid)
+        meta = store.get_metadata(cid)
+        if ((task and task.workspace != workspace)
+                or (meta and store.get_metadata(cid, workspace=workspace) is None)):
+            raise ConversationWorkspaceMismatch("Reopen this conversation in its original workspace.")
+        if not meta:
+            return
+        cid = meta.get("parent_id")
+
+
 async def _start_chat_turn(request: Request, body: dict, t0: float, t1: float, *, turn_id: str | None,
                            after_current_turn: bool = False):
     conversation_id = body["conversation_id"]
+    _require_write_workspace(conversation_id, task_workspace())
     body.pop("require_goal_start", None)
     cid_tag = conversation_id[:8]
     metadata = store.get_metadata(conversation_id) or {}
@@ -320,6 +342,8 @@ async def _start_chat_turn(request: Request, body: dict, t0: float, t1: float, *
     # does not exist in the index yet.
     conv_type = body.pop("conv_type", "user_chat")
     parent_id = body.pop("parent_id", None)
+    if parent_id is not None:
+        _require_write_workspace(require_conversation_id(parent_id), task_workspace())
     tool_call_id = body.pop("tool_call_id", None)
 
     # Subagent inherits parent's provider by default
@@ -580,10 +604,7 @@ async def cancel_conversation_stream(conversation_id: str):
     async with _turn_admission_lock(conversation_id):
         workspace = task_workspace()
         task = store.tasks.get(conversation_id)
-        if ((task and task.workspace != workspace)
-                or (store.get_metadata(conversation_id, workspace=workspace) is None
-                    and store.get_metadata(conversation_id) is not None)):
-            raise ConversationWorkspaceMismatch("Reopen this conversation in its original workspace before cancelling.")
+        _require_write_workspace(conversation_id, workspace)
         store.stop_pending_continuation(conversation_id, workspace)
         if task and (pending := store.pending_goal_continuation(task)):
             store.stop_pending_continuation(pending, workspace)
@@ -1634,6 +1655,15 @@ async def health():
 @app.put("/api/conversations/{conversation_id}")
 async def save_conversation(conversation_id: str, body: ConversationSave):
     """Create or overwrite a conversation (full replacement)."""
+    if body.parent_id is not None:
+        _require_write_workspace(require_conversation_id(body.parent_id), task_workspace())
+    _require_write_workspace(conversation_id, task_workspace())
+    metadata = store.get_metadata(conversation_id) or {}
+    owner = active_streams.get(conversation_id)
+    if (metadata.get("status") == CONTINUATION_PENDING or body.status == CONTINUATION_PENDING
+            or (owner is not None and not owner.finished)):
+        raise HTTPException(status_code=409, detail="A running or pending turn owns this conversation.")
+    _reject_waiting_successor(metadata)
     store.create_conversation(
         conversation_id=conversation_id,
         parent_id=body.parent_id,
@@ -1717,6 +1747,14 @@ async def delete_conversation(conversation_id: str):
         subtree = store.ids_in_subtree(conversation_id)
     except KeyError:
         raise HTTPException(status_code=404, detail="Conversation not found")
+    workspace = task_workspace()
+    for cid in subtree:
+        _require_write_workspace(cid, workspace)
+        # Removing a predecessor also interrupts its pending successor, even
+        # if the predecessor is a legacy record with no scope of its own.
+        successor = (store.get_metadata(cid) or {}).get("continued_to")
+        if successor and (store.get_metadata(successor) or {}).get("status") == CONTINUATION_PENDING:
+            _require_write_workspace(successor, workspace)
     for cid in subtree:
         task = store.tasks.get(cid)
         if task and task.conversation_id == cid:

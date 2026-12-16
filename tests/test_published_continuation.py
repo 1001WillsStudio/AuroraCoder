@@ -27,6 +27,51 @@ def publish_fixture(store, workspace):
     return origin, plan, store.publish_continuation(origin, **plan)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("side", ["source", "child"])
+async def test_replace_cannot_strand_a_saved_launch(tmp_path, monkeypatch, side):
+    store = ConversationStore(tmp_path)
+    source, _, child = publish_fixture(store, tmp_path)
+    monkeypatch.setattr(routes, "store", store)
+    monkeypatch.setattr(routes, "task_workspace", lambda: str(tmp_path))
+    target = child if side == "child" else source
+    original = store.get_messages(target)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.put(f"/api/conversations/{target}", json={"messages": []})
+    assert response.status_code == 409
+    reopened = ConversationStore(tmp_path)
+    assert reopened.pending_continuations(str(tmp_path)) == [child]
+    assert reopened.get_messages(target) == original
+    assert reopened.claim_continuation(child, str(tmp_path)) is not None
+    assert reopened.claim_continuation(child, str(tmp_path)) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("target", ["source", "successor", "subagent"])
+async def test_delete_checks_workspace_before_cancelling_or_removing(tmp_path, monkeypatch, target):
+    workspace = str(tmp_path / "original")
+    store = ConversationStore(tmp_path)
+    source = store.create_conversation(workspace=workspace)
+    successor = store.publish_continuation(source, source_turn_id=None, workspace=workspace, receipt="handoff",
+                                           prompt="continue", provider="fixture", options={})
+    nested = store.create_conversation(parent_id=source, conv_type="subagent")
+    monkeypatch.setattr(routes, "store", store)
+    monkeypatch.setattr(routes, "task_workspace", lambda: str(tmp_path / "other"))
+    cancelled = []
+
+    async def cancel(cid):
+        cancelled.append(cid)
+
+    monkeypatch.setattr(routes, "_cancel_active_stream", cancel)
+    cid = {"source": source, "successor": successor, "subagent": nested}[target]
+    with pytest.raises(ConversationWorkspaceMismatch):
+        await routes.delete_conversation(cid)
+    assert cancelled == []
+    assert store.pending_continuations(workspace) == [successor]
+    monkeypatch.setattr(routes, "task_workspace", lambda: workspace)
+    assert (await routes.delete_conversation(cid))["deleted"] == cid
+
+
 def test_publication_is_exact_and_keeps_committed_inputs_until_the_successor(tmp_path):
     store = ConversationStore(tmp_path)
     origin, plan, successor = publish_fixture(store, tmp_path)

@@ -39,13 +39,10 @@ try:
         prefetch_primary_tools as _native_prefetch_primary_tools,
     )
     from toolstore.config_manager import ConfigManager
-except ImportError as e:
+except ImportError:
     # ── ToolStore library is NOT installed ──────────────────────────
     def _raw_tool_store_tool(**kwargs):
-        return (
-            f"Error: Could not load ToolStore library. "
-            f"Is 'toolstore' installed? Details: {e}"
-        )
+        return "Error: Could not load ToolStore. Check that the toolstore package is installed."
 
     def get_config_path() -> str:
         return "toolstore not available"

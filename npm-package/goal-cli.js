@@ -94,6 +94,10 @@ function client(address, env) {
   const base = gatewayApi(address || env.AURORACODER_GATEWAY_URL || "http://127.0.0.1:8081");
   const suppliedToken = env.AURORACODER_ACCESS_TOKEN;
   const password = env.AURORACODER_ACCESS_PASSWORD;
+  if ((suppliedToken || password) && base.protocol === "http:" &&
+      !["localhost", "127.0.0.1", "[::1]"].includes(base.hostname)) {
+    throw new Error("A gateway with credentials requires HTTPS or a local HTTP address.");
+  }
   let token = suppliedToken;
 
   async function request(path, { method = "GET", body, timeout = 10000 } = {}) {

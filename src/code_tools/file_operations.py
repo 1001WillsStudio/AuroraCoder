@@ -139,7 +139,7 @@ class FileOperations:
             file_path = workspace_mutation_target(self.workspace_root, target_file)
             if not file_path.exists():
                 return f"File '{target_file}' does not exist"
-            if file_path.is_file():
+            if file_path.is_symlink() or file_path.is_file():
                 file_path.unlink()
                 return f"Successfully deleted file: {target_file}"
             elif file_path.is_dir():

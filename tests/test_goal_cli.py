@@ -16,6 +16,20 @@ CLI = Path(__file__).resolve().parents[1] / "npm-package" / "cli.js"
 
 
 @pytest.mark.skipif(NODE is None, reason="Node is required for the npm CLI")
+@pytest.mark.parametrize("credential", ["TOKEN", "PASSWORD"])
+def test_refuse_remote_plaintext_credentials_before_fetch(credential):
+    script = """
+    const { runGoalCli } = require('./goal-cli.js');
+    global.fetch = () => { throw Error('unexpected request'); };
+    runGoalCli(['list', '--gateway', 'http://gateway.invalid'], { [process.argv[1]]: 'fixture' })
+      .catch(error => { console.error(error.message); process.exitCode = 1; });
+    """
+    result = subprocess.run([NODE, "-e", script, f"AURORACODER_ACCESS_{credential}"],
+                            cwd=CLI.parent, capture_output=True, text=True, timeout=5)
+    assert result.returncode == 1 and "requires HTTPS" in result.stderr
+
+
+@pytest.mark.skipif(NODE is None, reason="Node is required for the npm CLI")
 def test_packaged_goal_cli_uses_current_owner_and_waits_across_a_new_chat():
     calls = []
     creation_chat = "33be5c72-fae9-4a0e-9004-9722f2d45af8"
