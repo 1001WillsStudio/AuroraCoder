@@ -8,6 +8,8 @@ from pathlib import Path
 import os
 import sys
 
+from .opencode_go import BASE_URL as OPENCODE_GO_BASE_URL
+
 
 # ---------------------------------------------------------------------------
 # Data directory — all runtime data (conversation logs, training data, etc.)
@@ -50,8 +52,8 @@ MODEL_PROVIDERS = {
     },
     "opencode": {
         "id": "opencode",
-        "name": "OpenCode",
-        "base_url": "https://opencode.ai/zen/go/v1",
+        "name": "OpenCode Go",
+        "base_url": OPENCODE_GO_BASE_URL,
         "api_key": os.environ.get("OPENCODE_API_KEY", ""),
         "extra_body": None,
     },
@@ -69,11 +71,11 @@ MODEL_PROVIDERS = {
 PROVIDER_DEFAULT_MODELS = {
     "deepseek": [
         {"id": "deepseek-v4-pro", "name": "DeepSeek V4 Pro"},
-        {"id": "deepseek-v4-flash", "name": "DeepSeek V4 Flash"},
+        {"id": "deepseek-flash", "name": "DeepSeek V4.1 Flash"},
     ],
     "opencode": [
         {"id": "deepseek-v4-pro", "name": "OpenCode DS V4 Pro"},
-        {"id": "deepseek-v4-flash", "name": "OpenCode DS V4 Flash"},
+        {"id": "deepseek-v4.1-flash", "name": "OpenCode DS V4.1 Flash"},
     ],
     "nvidia": [
         {"id": "deepseek-ai/DeepSeek-V4-Pro", "name": "NVIDIA DS V4 Pro"},
@@ -104,7 +106,7 @@ MAX_TOOL_CALLS = 10  # Increased since native tool calling is more efficient
 
 # Iteration Limits
 MAX_ITERATIONS = 30  # Maximum iterations per turn before requiring user to continue
-MAX_STREAMING_RETRIES = 10  # Consecutive streaming failures before giving up
+MAX_STREAMING_RETRIES = 2  # Additional attempts after a transport failure while reading a stream
 
 # Tool Concurrency
 MAX_TOOL_CONCURRENCY = 5  # Max parallel threads for concurrent-safe tools
@@ -116,12 +118,19 @@ SUBAGENT_MAX_ITERATIONS = MAX_ITERATIONS  # Same cap as the parent agent
 # values live in MODEL_PROVIDERS[provider]["context_window"])
 CONTEXT_WINDOW_TOKENS = 128_000
 CONTEXT_WARN_THRESHOLD = 0.80
+GOAL_CHECKPOINT_THRESHOLD = 0.60
 
 # One-liner notice (injected once when tool first appears)
 _CONTINUATION_NOTICE_MARKER = "[CONTEXT CONTINUATION TOOL AVAILABLE]"
+CONTINUATION_TOOL_RESULT = "Continuing in a new chat with fresh context."
 CONTINUATION_NOTICE = (
     "⚠️ `continue_as_new_chat` is now available in your tool list — "
     "you are at ~80% context."
+)
+GOAL_CHECKPOINT_NOTICE = (
+    "The Goal is nearing its context handoff. Call update_task_checklist now with the latest observed results, "
+    "the work already done, and the next concrete step. Leave unverified criteria pending. "
+    "Save this checkpoint before reading another large result or starting more work."
 )
 
 # =============================================================================

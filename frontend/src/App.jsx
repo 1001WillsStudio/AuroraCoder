@@ -4,15 +4,26 @@ import { useAutoScroll } from './hooks/useAutoScroll'
 import { RotateCcw, X, ArrowDown, Menu } from 'lucide-react'
 import ChatMessage from './components/ChatMessage'
 import ChatInput from './components/ChatInput'
+import TaskChecklist from './components/TaskChecklist'
+import GoalDirectory from './components/GoalDirectory'
+import HistorySource from './components/HistorySource'
+import { historyReferenceFromUrl } from './utils/historySource'
+import useGoalSteering from './hooks/useGoalSteering'
 import LoginScreen from './components/LoginScreen'
 import Sidebar from './components/Sidebar'
 import WelcomeScreen from './components/WelcomeScreen'
 import SettingsPanel from './components/SettingsPanel'
-import { streamChat, getProviders, cancelConversation, getConversation, getActiveStreams, resumeStream, getTaskInstruction, setTaskInstruction, getInstanceInfo } from './services/api'
-import { isInterruptible, TASK_MARKER_START, TASK_MARKER_END } from './utils/streamUtils'
+import { streamChat, getProviders, cancelConversation, getConversation, deleteConversation, getActiveStreams, resumeStream, getTaskInstruction, setTaskInstruction, getInstanceInfo, searchWorkspaceFiles, forkConversation } from './services/api'
+import { hasCompleteToolBatch, TASK_MARKER_START, TASK_MARKER_END } from './utils/streamUtils'
+import { createSendLock, shouldAcceptStop } from './utils/composerGuard'
+import { addAttachedFile, removeAttachedFile } from './utils/attachedFiles'
 import { checkAuth, isAuthRequired } from './utils/auth.js'
 import { newConversationId } from './utils/uuid.js'
+import { parseConversationId, syncConversationUrl } from './utils/conversationUrl.js'
+import { deletedIdsFromResponse, nextOpenConversationId } from './utils/conversationDelete.js'
+import { pickSidebarProvider } from './utils/sidebarProvider.js'
 import CodePanel from './components/CodePanel'
+import UploadReview from './components/UploadReview'
 import { createStreamCallbacks } from './hooks/createStreamCallbacks'
 import { useFileTracking } from './hooks/useFileTracking'
 import useLanguage from './hooks/useLanguage'
@@ -45,7 +56,23 @@ function resolveProviderOptions(providers, selectedProvider) {
   }
 }
 
+function readDraft(entry) {
+  if (!entry) return { text: '', files: [] }
+  if (typeof entry === 'string') return { text: entry, files: [] }
+  return { text: entry.text || '', files: Array.isArray(entry.files) ? entry.files : [] }
+}
+
+function saveComposerDraft(map, id, text, files) {
+  const key = id ?? '__new__'
+  if ((text && text.trim()) || (files && files.length)) {
+    map.set(key, { text: text || '', files: files || [] })
+  } else {
+    map.delete(key)
+  }
+}
+
 function App() {
+  const [directoryGoalId, setDirectoryGoalId] = useState(null)
   const { t } = useLanguage()
 
   // ── Auth state ───────────────────────────────────────────────────────
@@ -75,9 +102,14 @@ function App() {
   const [rawMessages, setRawMessages] = useState([])
   const [inputValue, setInputValue] = useState('')
   const [isStreaming, setIsStreaming] = useState(false)
-  const [conversationId, setConversationId] = useState(null)
+  const [conversationId, setConversationId] = useState(() => (
+    typeof window !== 'undefined' ? parseConversationId(window.location.pathname) : null
+  ))
+  const [urlRestorePending, setUrlRestorePending] = useState(() => (
+    typeof window !== 'undefined' && Boolean(parseConversationId(window.location.pathname))
+  ))
   const [canContinue, setCanContinue] = useState(false)
-  const [pendingInterrupt, setPendingInterrupt] = useState(null)
+  const [queuedInput, setQueuedInput] = useState(null)
   const [sseReceived, setSseReceived] = useState(false)
   
   // Provider state
@@ -102,7 +134,7 @@ function App() {
     showCodePanel, setShowCodePanel,
     isLoadingFiles,
     fileTreeRefreshTrigger, setFileTreeRefreshTrigger,
-    isUploading, uploadInputRef,
+    isUploading, uploadInputRef, uploadReview,
     handleFileClose, handleCloseCodePanel,
     handleRefreshFiles, handlePathDeleted, handleFileTreeClick, handleUploadProject,
     setEditedFiles, setClosedFiles,
@@ -119,6 +151,9 @@ function App() {
   const [historyRefreshTrigger, setHistoryRefreshTrigger] = useState(0)
   const [activeConvoWarning, setActiveConvoWarning] = useState(false)
   const draftInputsRef = useRef(new Map())
+  const [attachedFiles, setAttachedFiles] = useState([])
+  const attachedFilesRef = useRef(attachedFiles)
+  attachedFilesRef.current = attachedFiles
   const [viewMode, setViewMode] = useState('main')
   const [parentConversationId, setParentConversationId] = useState(null)
   // Map from tool_call_id → child_id for accurate correlation between
@@ -127,15 +162,25 @@ function App() {
   const [showSettings, setShowSettings] = useState(false)
   const [sidebarOpen, setSidebarOpen] = useState(false)
   const [forkWarning, setForkWarning] = useState(null)
+  const [forkError, setForkError] = useState(null)
   const messagesEndRef = useRef(null)
   const inputRef = useRef(null)
     const inputValueRef = useRef(inputValue)
     inputValueRef.current = inputValue
   const abortControllerRef = useRef(null)
-  const pendingInterruptRef = useRef(null)
+  const sendLockRef = useRef(createSendLock())
+  const sendStartedAtRef = useRef(0)
+  const queuedInputRef = useRef(null)
+  const viewEpochRef = useRef(0)
+  const pendingConversationLoadRef = useRef(null)
   const conversationIdRef = useRef(null)
+  const handleSendRef = useRef(null)
+  const handleLoadConversationRef = useRef(null)
+  const handleClearRef = useRef(null)
+  const defaultProviderIdRef = useRef(null)
   const continuationNavigatedRef = useRef(new Set())
   const forkClickRef = useRef({ time: 0, idx: -1 })
+  const forkAttemptRef = useRef(null)
 
   // ── Effects ─────────────────────────────────────────────────────────────
 
@@ -192,12 +237,12 @@ function App() {
         if (cancelled) return
         setProviders(data.providers || [])
         setProvidersLoading(false)
-        const savedProvider = localStorage.getItem('selectedProvider')
-        if (savedProvider && data.providers?.find(p => p.id === savedProvider)) {
-          setSelectedProvider(savedProvider)
-        } else {
-          setSelectedProvider(data.default || data.providers?.[0]?.id)
-        }
+        // Settings → Default Model (`data.default`) wins over last-used.
+        // Last-used localStorage is only a fallback when the providers
+        // request fails (catch below).
+        const next = pickSidebarProvider(data.providers, data.default, null)
+        defaultProviderIdRef.current = next
+        setSelectedProvider(next)
       } catch {
         if (cancelled) return
         // Keep providersLoading=true so the dropdown shows "Loading…"
@@ -235,6 +280,12 @@ function App() {
     conversationIdRef.current = conversationId
   }, [conversationId])
 
+  // Implicit id assignment (first SSE conversation_id) writes /c/{id} without
+  // a new history row so Reload has something to restore.
+  useEffect(() => {
+    syncConversationUrl(conversationId, { mode: 'replace' })
+  }, [conversationId])
+
   useEffect(() => {
     if (!showTaskInstructions) return
     function handleClick(e) {
@@ -259,38 +310,119 @@ function App() {
 
   const toggleTheme = () => setTheme(prev => prev === 'dark' ? 'light' : 'dark')
 
-  const handleSend = async (interruptMessages = null, overrideMessage = null, options = {}) => {
+  const beginConversationView = useCallback(() => {
+    viewEpochRef.current += 1
+    pendingConversationLoadRef.current?.abort()
+    pendingConversationLoadRef.current = null
+    return viewEpochRef.current
+  }, [])
+
+  const setQueuedFollowUp = useCallback((pending) => {
+    queuedInputRef.current = pending
+    setQueuedInput(pending)
+  }, [])
+
+  const restoreQueuedInput = useCallback(() => {
+    const pending = queuedInputRef.current
+    if (!pending) return
+    setQueuedFollowUp(null)
+    setInputValue(pending.message)
+    setAttachedFiles(pending.attachedFiles || [])
+  }, [setQueuedFollowUp])
+
+  const stashConversationDraft = useCallback((id) => {
+    const pending = queuedInputRef.current
+    saveComposerDraft(draftInputsRef.current, id, pending?.message ?? inputValueRef.current,
+      pending?.attachedFiles ?? attachedFilesRef.current)
+    setQueuedFollowUp(null)
+  }, [setQueuedFollowUp])
+
+  const confirmConversationId = useCallback((id) => {
+    if (!id) return
+    conversationIdRef.current = id
+    setConversationId(id)
+  }, [])
+
+  const goalRunRef = useRef(null)
+  const chatCallbacks = useCallback((isCurrentView, options = {}) => createStreamCallbacks({
+    isCurrentView,
+    setMessages, setRawMessages, setConversationId: confirmConversationId, setCanContinue,
+    setIsStreaming, setHistoryRefreshTrigger, setSubagentChildIds,
+    handleSend: (...args) => handleSendRef.current?.(...args),
+    handleLoadConversation: (...args) => handleLoadConversationRef.current?.(...args),
+    queuedInputRef, continuationNavigatedRef,
+    withQueuedInput: true,
+    withRetry: true,
+    onMessagesRefresh: handleRefreshFiles,
+    onFirstSse: () => setSseReceived(true),
+    onGoalRun: (run) => { if (run?.goal_id && run?.run_id) goalRunRef.current = run },
+    onStreamEnd: restoreQueuedInput,
+    onQueuedInputSent: () => setQueuedInput(null),
+    ensureAssistantTail: true,
+    ...options,
+  }), [confirmConversationId, handleRefreshFiles, restoreQueuedInput])
+
+  const latestChatState = useRef(null)
+  latestChatState.current = { isStreaming, rawMessages }
+  const goalSteering = useGoalSteering(conversationId, (entry, fallback) => {
+    const { conversationId: cid, message, attachedFiles: files } = entry
+    if (conversationIdRef.current !== cid || pendingConversationLoadRef.current) {
+      saveComposerDraft(draftInputsRef.current, cid, message, files)
+      return
+    }
+    const latest = latestChatState.current
+    if (fallback && !latest.isStreaming) {
+      handleSendRef.current?.(latest.rawMessages, message, { attachedFiles: files })
+    } else if (fallback) {
+      setQueuedFollowUp({ message, attachedFiles: files })
+    } else {
+      setInputValue(message)
+      setAttachedFiles(files)
+    }
+  })
+
+  const handleSend = async (finishedMessages = null, overrideMessage = null, options = {}) => {
+    if (pendingConversationLoadRef.current) return
+    const viewEpoch = viewEpochRef.current
+    const isCurrentView = () => viewEpoch === viewEpochRef.current
     const sendT0 = performance.now()
     const log = (label) => console.log(`[timing][handleSend] ${performance.now().toFixed(1)}ms | ${label} (+${(performance.now() - sendT0).toFixed(1)}ms)`)
     log('entered')
 
-    const messageToSend = overrideMessage || inputValue.trim()
-    if (!messageToSend) return
+    const { attachedFiles: optionFiles, ...restOptions } = options
+    const filesToAttach = Array.isArray(optionFiles) ? optionFiles : attachedFilesRef.current
+    const typedText = overrideMessage != null ? String(overrideMessage) : inputValue
+    const messageToSend = typedText.trim()
+    if (!messageToSend && filesToAttach.length === 0) return
 
-    if (!conversationId && !interruptMessages) {
+    const sendToken = sendLockRef.current.begin(Boolean(finishedMessages?.length))
+    if (sendToken == null) return
+    sendStartedAtRef.current = Date.now()
+    const releaseSend = () => sendLockRef.current.end(sendToken)
+
+    if (!conversationId && !finishedMessages) {
       log('getActiveStreams check start')
       try {
         const { active } = await getActiveStreams()
         log('getActiveStreams check done')
-        if (active && active.length > 0) {
+        if (isCurrentView() && active?.length > 0) {
           setActiveConvoWarning(true)
+          releaseSend()
           return
         }
       } catch { /* server unreachable — allow send */ }
     }
+    if (!isCurrentView()) { releaseSend(); return }
     setActiveConvoWarning(false)
 
     const userMessageText = messageToSend
-    const appliedInstruction = (systemPrompt.trim() && !conversationId)
+    const cid = conversationIdRef.current || conversationId || null
+    const appliedInstruction = (systemPrompt.trim() && !cid)
       ? systemPrompt.trim()
       : ''
-    // First send keeps conversation_id null so the gateway allocates it.
-    const cid = conversationIdRef.current || conversationId || null
     const apiMessage = appliedInstruction
       ? `${TASK_MARKER_START}\n${appliedInstruction}\n${TASK_MARKER_END}\n\n${userMessageText}`
       : userMessageText
-
-    const isInterrupt = interruptMessages !== null && interruptMessages.length > 0
 
     if (abortControllerRef.current) {
       log('aborting previous controller')
@@ -299,127 +431,105 @@ function App() {
       log('abort done')
     }
 
-    // When interrupting, call cancelConversation.  The gateway cancels
-    // the old stream (triggering final persistence in its finally block)
-    // and returns the latest raw_messages — including content that was
-    // only delivered via deltas and never made it into the frontend's
-    // rawMessages state.  Without this the backend receives a stale
-    // history with the assistant's ``content`` still at ``""``.
-    let latestRawMessages = null
-    if (isInterrupt && cid) {
-      try {
-        const result = await cancelConversation(cid)
-        if (result?.raw_messages?.length > 0) {
-          latestRawMessages = result.raw_messages
-        }
-        log('cancel returned latest messages')
-      } catch (e) {
-        console.warn('[handleSend] Cancel fetch failed, using stale messages:', e.message)
-      }
-    }
-
     log('setState batch (messages, streaming, etc.)')
     const userBubble = { role: 'user', content: userMessageText }
     if (appliedInstruction) {
       userBubble.taskInstruction = appliedInstruction
     }
+    if (filesToAttach.length > 0) {
+      userBubble.attachedFiles = filesToAttach
+    }
     setMessages(prev => [...prev, userBubble, { role: 'assistant', content: '' }])
     setInputValue('')
+    setAttachedFiles([])
     setIsStreaming(true)
     setSseReceived(false)
     setCanContinue(false)
     setHistoryRefreshTrigger(prev => prev + 1)
     resetToFollowing()
 
-    let messagesToSend = null
-    if (isInterrupt) {
-      messagesToSend = latestRawMessages || interruptMessages
-      if (latestRawMessages) {
-        setRawMessages(latestRawMessages)
-      }
-    } else if (cid && rawMessages.length > 0) {
-      messagesToSend = rawMessages
-    }
+    const messagesToSend = finishedMessages || (cid && rawMessages.length ? rawMessages : null)
 
     // Same resolution as handleContinue: see resolveProviderOptions() above.
     // Both paths MUST stay aligned so Continue can never end up on a
     // different/unconfigured provider than a normal send.
+    const requestedId = cid || newConversationId()
+    const turnId = newConversationId()
+    goalRunRef.current = null
     const opts = {
-      ...options,
+      ...restOptions,
       ...resolveProviderOptions(providers, selectedProvider),
+      attached_files: filesToAttach,
+      turnId,
     }
-    setLastRequest({ message: userMessageText, conversationId: cid, provider: selectedProvider, existingMessages: messagesToSend })
+    setLastRequest({
+      message: userMessageText,
+      apiMessage,
+      conversationId: requestedId,
+      turnId,
+      provider: selectedProvider,
+      existingMessages: messagesToSend,
+      attachedFiles: filesToAttach,
+    })
 
     log('about to call streamChat()')
+    const controller = new AbortController()
+    abortControllerRef.current = controller
     try {
-      abortControllerRef.current = new AbortController()
-      const callbacks = createStreamCallbacks({
-        setMessages, setRawMessages,
-        setConversationId: (id) => {
-          if (id) conversationIdRef.current = id
-          setConversationId(id)
+      const callbacks = chatCallbacks(isCurrentView, {
+        overrides: {
+          onConversationId: (id) => {
+            if (!id) return
+            confirmConversationId(id)
+            const pending = queuedInputRef.current
+            if (pending && goalSteering.send(id, pending.message, pending.attachedFiles, goalRunRef.current)) {
+              setQueuedFollowUp(null)
+            }
+          },
         },
-        setCanContinue,
-        setIsStreaming, setHistoryRefreshTrigger, setSubagentChildIds,
-        handleSend, handleLoadConversation,
-        pendingInterruptRef, continuationNavigatedRef, abortControllerRef,
-        withInterrupt: true,
-        withRetry: true,
-        onMessagesRefresh: handleRefreshFiles,
-        onFirstSse: () => setSseReceived(true),
-        onStreamEnd: () => { setPendingInterrupt(null); pendingInterruptRef.current = null },
-        onInterruptFired: () => setPendingInterrupt(null),
-        ensureAssistantTail: true,
       })
-      await streamChat(apiMessage, cid, callbacks, abortControllerRef.current.signal, messagesToSend, selectedProvider, opts)
+      await streamChat(apiMessage, requestedId, callbacks, controller.signal, messagesToSend, selectedProvider, opts)
     } catch (error) {
       if (error.name !== 'AbortError') console.error('Chat error:', error)
-      setIsStreaming(false)
+      if (isCurrentView() && abortControllerRef.current === controller) setIsStreaming(false)
+    } finally {
+      releaseSend()
     }
   }
 
-  const handleInterruptSend = () => {
-    if (!inputValue.trim()) return
+  const handleQueueInput = () => {
+    if (pendingConversationLoadRef.current) return
+    const message = inputValue.trim()
+    if (!message && attachedFiles.length === 0) return
     if (!isStreaming) { handleSend(); return }
-    if (isInterruptible(rawMessages)) {
-      handleSend(rawMessages)
+    const cid = conversationIdRef.current || conversationId
+    const files = [...attachedFiles]
+    if (cid) {
+      if (!goalSteering.send(cid, message, files, goalRunRef.current)) return
     } else {
-      const interruptData = { message: inputValue.trim(), rawMessages }
-      setPendingInterrupt(interruptData)
-      pendingInterruptRef.current = interruptData
-      setInputValue('')
+      setQueuedFollowUp({ message, attachedFiles: files })
     }
+    setInputValue('')
+    setAttachedFiles([])
   }
 
   const handleContinue = async () => {
-    if (!conversationId || isStreaming || rawMessages.length === 0) return
+    if (!conversationId || isStreaming || rawMessages.length === 0 || pendingConversationLoadRef.current) return
+    const viewEpoch = viewEpochRef.current
+    const isCurrentView = () => viewEpoch === viewEpochRef.current
+    setLastRequest(null)
     setIsStreaming(true)
     setSseReceived(false)
     setCanContinue(false)
+    const controller = new AbortController()
+    abortControllerRef.current = controller
     try {
-      abortControllerRef.current = new AbortController()
-      const callbacks = createStreamCallbacks({
-        setMessages, setRawMessages, setConversationId, setCanContinue,
-        setIsStreaming, setHistoryRefreshTrigger, setSubagentChildIds,
-        handleSend: null, handleLoadConversation,
-        pendingInterruptRef: null, continuationNavigatedRef, abortControllerRef: null,
-        withInterrupt: false,
-        withRetry: false,
-        onMessagesRefresh: handleRefreshFiles,
-        onFirstSse: () => setSseReceived(true),
-        ensureAssistantTail: true,
-      })
-      // IMPORTANT: Continue must send the EXACT same provider fields as a
-      // normal send (handleSend).  Both handlers resolve `provider_id`/
-      // `model` through the SAME helper — resolveProviderOptions() — so a
-      // future refactor of provider id derivation cannot make Continue's
-      // payload diverge from a normal send. (See the docstring above for the
-      // original "Provider '<client>' is not configured" mismatch this closes.)
+      const callbacks = chatCallbacks(isCurrentView, { withRetry: false })
       const opts = resolveProviderOptions(providers, selectedProvider)
-      await streamChat(null, conversationId, callbacks, abortControllerRef.current.signal, rawMessages, selectedProvider, opts)
+      await streamChat(null, conversationId, callbacks, controller.signal, rawMessages, selectedProvider, opts)
     } catch (error) {
       if (error.name !== 'AbortError') console.error('Continue error:', error)
-      setIsStreaming(false)
+      if (isCurrentView() && abortControllerRef.current === controller) setIsStreaming(false)
     }
   }
   // ── Fork helpers ─────────────────────────────────────────────────
@@ -444,7 +554,10 @@ function App() {
     return rawMessages.length
   }, [rawMessages, messages])
 
-  const handleForkConversation = useCallback((frontendMsgIdx, skipWarning = false) => {
+  const handleForkConversation = useCallback(async (frontendMsgIdx, skipWarning = false) => {
+    const expectedMessage = messages[frontendMsgIdx]?.content
+    if (!conversationId || typeof expectedMessage !== 'string' || forkAttemptRef.current?.pending) return
+    setForkError(null)
     const rawIdx = findForkPoint(frontendMsgIdx)
     const CODE_MUTATING = ['run_terminal_command', 'write_file', 'edit_file', 'delete_file']
     const toolsAfterFork = []
@@ -458,35 +571,45 @@ function App() {
       setForkWarning({ frontendMsgIdx, rawIdx, toolsAfterFork })
       return
     }
-    if (abortControllerRef.current) { abortControllerRef.current.abort(); abortControllerRef.current = null }
-    if (inputValueRef.current.trim()) draftInputsRef.current.set(conversationId ?? '__new__', inputValueRef.current)
-    setConversationId(newConversationId())
-    setRawMessages(rawMessages.slice(0, rawIdx))
-    setMessages(messages.slice(0, frontendMsgIdx))
-    setIsStreaming(false)
-    setCanContinue(false)
+    const before = messages.slice(0, frontendMsgIdx).filter(message => message.role === 'user').length
+    const viewEpoch = viewEpochRef.current
+    const previous = forkAttemptRef.current
+    const receipt = previous?.viewEpoch === viewEpoch && previous.before === before && previous.expectedMessage === expectedMessage
+      ? previous.receipt
+      : newConversationId()
+    const attempt = { viewEpoch, receipt, before, expectedMessage, pending: true }
+    forkAttemptRef.current = attempt
     setForkWarning(null)
-    setEditedFiles([])
-    setClosedFiles(new Set())
-    setViewMode('main')
-    setInputValue('')
-    setHistoryRefreshTrigger(prev => prev + 1)
+    try {
+      const fork = await forkConversation(conversationId, attempt)
+      if (fork.id !== receipt || fork.forked_from_id !== conversationId) throw new Error('Unexpected fork receipt.')
+      forkAttemptRef.current = null
+      setHistoryRefreshTrigger(prev => prev + 1)
+      if (viewEpoch === viewEpochRef.current) await handleLoadConversationRef.current?.(fork.id)
+    } catch (error) {
+      attempt.pending = false
+      if (viewEpoch === viewEpochRef.current) setForkError(error.status === 409 ? 'app.forkChanged' : 'app.forkFailed')
+    }
   }, [rawMessages, messages, conversationId, findForkPoint])
 
   const handleForkDismiss = useCallback(() => setForkWarning(null), [])
 
-    const handleClear = () => {
+  const handleClear = (options = {}) => {
+    const viewEpoch = beginConversationView()
     setSidebarOpen(false)
-    if (inputValue.trim()) draftInputsRef.current.set(conversationId ?? '__new__', inputValue)
+    if (!options?.skipNavigate) {
+      syncConversationUrl(null, { mode: 'push' })
+    }
+    stashConversationDraft(conversationId)
     if (abortControllerRef.current) abortControllerRef.current.abort()
+    abortControllerRef.current = null
     setMessages([])
     setRawMessages([])
     conversationIdRef.current = null
     setConversationId(null)
+    setLastRequest(null)
     setIsStreaming(false)
     setCanContinue(false)
-    setPendingInterrupt(null)
-    pendingInterruptRef.current = null
     setEditedFiles([])
     setClosedFiles(new Set())
     setActiveConvoWarning(false)
@@ -494,56 +617,99 @@ function App() {
     setParentConversationId(null)
     setSubagentChildIds({})
     setForkWarning(null)
+    setForkError(null)
     setHistoryRefreshTrigger(prev => prev + 1)
-    const draft = draftInputsRef.current.get('__new__') || ''
-    setInputValue(draft)
+    const draft = readDraft(draftInputsRef.current.get('__new__'))
+    setInputValue(draft.text)
+    setAttachedFiles(draft.files)
+    // Re-read Default Model so New Chat is correct even if Settings Save's
+    // delayed providers-changed event has not fired yet.
+    setSelectedProvider(pickSidebarProvider(providers, defaultProviderIdRef.current, null))
+    getProviders()
+      .then((data) => {
+        if (viewEpoch !== viewEpochRef.current) return
+        const next = pickSidebarProvider(data.providers, data.default, null)
+        defaultProviderIdRef.current = next
+        setProviders(data.providers || [])
+        setSelectedProvider(next)
+      })
+      .catch(() => { /* keep the ref-based pick above */ })
     inputRef.current?.focus()
   }
 
+  const cancelAndRestoreSnapshot = useCallback(async (cid, viewEpoch) => {
+    if (!cid) return
+    const result = await cancelConversation(cid)
+    if (viewEpoch !== viewEpochRef.current) return
+    if (result?.raw_messages?.length) setRawMessages(result.raw_messages)
+    if (result?.frontend_messages?.length) setMessages(result.frontend_messages)
+  }, [])
+
   const handleStop = async () => {
+    if (!shouldAcceptStop(sendStartedAtRef.current)) return
+    const viewEpoch = viewEpochRef.current
+    // The gateway can already own the turn before its response headers arrive.
+    const cid = conversationIdRef.current || lastRequest?.conversationId
+    restoreQueuedInput()
     if (abortControllerRef.current) abortControllerRef.current.abort()
-    if (conversationId) {
-      try {
-        const result = await cancelConversation(conversationId)
-        if (result?.raw_messages?.length > 0) {
-          setRawMessages(result.raw_messages)
-        }
-      } catch { /* ignore — best-effort cancel */ }
-    }
+    await cancelAndRestoreSnapshot(cid, viewEpoch)
+    if (viewEpoch !== viewEpochRef.current) return
 
     setIsStreaming(false)
-    setPendingInterrupt(null)
-    pendingInterruptRef.current = null
     setActiveConvoWarning(false)
     setHistoryRefreshTrigger(prev => prev + 1)
   }
 
   const handleStopTool = useCallback(async () => {
+    const viewEpoch = viewEpochRef.current
+    restoreQueuedInput()
     if (abortControllerRef.current) abortControllerRef.current.abort()
     const cid = conversationIdRef.current
-    if (cid) {
-      try {
-        await cancelConversation(cid)
-      } catch { /* ignore — best-effort cancel */ }
-    }
+    await cancelAndRestoreSnapshot(cid, viewEpoch)
+    if (viewEpoch !== viewEpochRef.current) return
 
     setIsStreaming(false)
-    setPendingInterrupt(null)
-    pendingInterruptRef.current = null
-  }, [])
+  }, [cancelAndRestoreSnapshot, restoreQueuedInput])
 
-  const handleLoadConversation = useCallback(async (targetConversationId) => {
+  const handleLoadConversation = useCallback(async (targetConversationId, options = {}) => {
+    const viewEpoch = beginConversationView()
+    setForkError(null)
+    const isCurrentView = () => viewEpoch === viewEpochRef.current
+    const sourceId = conversationIdRef.current || conversationId
+    const carried = options?.carryPendingSteering ? queuedInputRef.current : null
     setSidebarOpen(false)
-    if (inputValueRef.current.trim()) draftInputsRef.current.set(conversationId ?? '__new__', inputValueRef.current)
+    if (!options?.skipNavigate) {
+      syncConversationUrl(targetConversationId, { mode: 'push' })
+    }
+    stashConversationDraft(sourceId)
     if (abortControllerRef.current) {
       abortControllerRef.current.abort()
       abortControllerRef.current = null
     }
+    const loadController = new AbortController()
+    pendingConversationLoadRef.current = loadController
     let isSubagent = false // declared here so the finally block can read it
     try {
-      const conv = await getConversation(targetConversationId)
+      let conv = await getConversation(targetConversationId, loadController.signal)
+      if (!isCurrentView()) return
+      if (options.followContinuation && conv.new_conversation_id) {
+        const nextId = conv.new_conversation_id
+        const next = await getConversation(nextId, loadController.signal).catch(error => {
+          if (error.name === 'AbortError') throw error
+          return null
+        })
+        if (!isCurrentView()) return
+        if (next) {
+          conv = next
+          targetConversationId = nextId
+          syncConversationUrl(nextId, { mode: 'replace' })
+        }
+      }
+      pendingConversationLoadRef.current = null
       isSubagent = conv.type === 'subagent'
-      setConversationId(targetConversationId)
+      confirmConversationId(targetConversationId)
+      setLastRequest(null)
+      setSubagentChildIds({})
       setRawMessages(conv.messages || [])
       setMessages(conv.frontend_messages || [])
       setCanContinue(!isSubagent && conv.status === STATUS.MAX_ITERATIONS_REACHED)
@@ -553,61 +719,89 @@ function App() {
       setClosedFiles(new Set())
       setViewMode(isSubagent ? 'subagent' : 'main')
       setParentConversationId(isSubagent ? conv.parent_id : null)
-      const draft = isSubagent ? '' : (draftInputsRef.current.get(targetConversationId) || '')
-      setInputValue(draft)
-      if (conv.status === STATUS.RUNNING) {
+      const draft = isSubagent ? { text: '', files: [] } : readDraft(draftInputsRef.current.get(targetConversationId))
+      setInputValue(draft.text)
+      setAttachedFiles(draft.files)
+      if (carried && !isSubagent) {
+        draftInputsRef.current.delete(sourceId || '__new__')
+        setQueuedFollowUp(carried)
+      }
+      if (conv.status === STATUS.RUNNING || conv.status === 'continuation_pending' ||
+        (carried && !isSubagent && conv.status === 'continued')) {
         setIsStreaming(true)
         setSseReceived(false)
         abortControllerRef.current = new AbortController()
         try {
-          const callbacks = createStreamCallbacks({
-            setMessages, setRawMessages, setConversationId, setCanContinue,
-            setIsStreaming, setHistoryRefreshTrigger, setSubagentChildIds,
-            handleSend: null, handleLoadConversation,
-            pendingInterruptRef: null, continuationNavigatedRef, abortControllerRef: null,
-            withInterrupt: false,
-            withRetry: false,
-            onMessagesRefresh: handleRefreshFiles,
-            onFirstSse: () => setSseReceived(true),
-            onStreamEnd: () => { setPendingInterrupt(null); pendingInterruptRef.current = null },
-            ensureAssistantTail: true,
-            overrides: {
+          const callbacks = chatCallbacks(isCurrentView, {
+            handleSend: (...args) => {
+              if (conversationIdRef.current === targetConversationId) handleSendRef.current?.(...args)
+            },
+            withQueuedInput: !isSubagent,
+            withRetry: !isSubagent,
+            overrides: isSubagent ? {
               onDone: (data) => {
                 setIsStreaming(false)
                 if (data.messages) setMessages(data.messages)
                 if (data.raw_messages) setRawMessages(data.raw_messages)
-                setCanContinue(!isSubagent && data.status === STATUS.MAX_ITERATIONS_REACHED)
+                setCanContinue(false)
                 setHistoryRefreshTrigger(prev => prev + 1)
               },
-            },
+            } : {},
           })
           await resumeStream(targetConversationId, callbacks, abortControllerRef.current.signal)
         } catch (err) {
           if (err.name !== 'AbortError') console.error('[resume stream]', err)
-          setIsStreaming(false)
+          if (isCurrentView()) setIsStreaming(false)
+        }
+      } else if (carried && !isSubagent) {
+        const raw = conv.messages || []
+        const finished = [STATUS.COMPLETED, STATUS.MAX_ITERATIONS_REACHED].includes(conv.status)
+        if (finished && raw.length && hasCompleteToolBatch(raw)) {
+          setQueuedFollowUp(null)
+          handleSendRef.current?.(raw, carried.message, {
+            attachedFiles: carried.attachedFiles || [],
+          })
+        } else {
+          restoreQueuedInput()
         }
       }
     } catch (e) {
+      if (!isCurrentView()) return
       console.error('[handleLoadConversation] Failed:', e)
+      setIsStreaming(false)
+      if (carried && conversationIdRef.current === sourceId) {
+        syncConversationUrl(sourceId, { mode: 'replace' })
+        setInputValue(carried.message)
+        setAttachedFiles(carried.attachedFiles || [])
+      }
+      if (options?.skipNavigate) {
+        setConversationId(prev => (prev === targetConversationId ? null : prev))
+      }
     } finally {
+      if (pendingConversationLoadRef.current === loadController) pendingConversationLoadRef.current = null
       // Scroll to bottom after loading a non-subagent conversation
-      if (!isSubagent) {
+      if (!isSubagent && isCurrentView()) {
         // Schedule after DOM commit so the container has the new content
-        requestAnimationFrame(() => resetToFollowing())
+        requestAnimationFrame(() => {
+          if (isCurrentView()) resetToFollowing()
+        })
       }
     }
-  }, [conversationId, resetToFollowing])
+  }, [conversationId, resetToFollowing, beginConversationView, chatCallbacks, confirmConversationId,
+    restoreQueuedInput, setQueuedFollowUp, stashConversationDraft])
 
   const handleRetry = useCallback(async () => {
-    // Try Again is not a new send: it must reuse the conversation the
-    // gateway already created. Falling through handleSend would treat a
-    // first-turn 500 like a brand-new chat (null id + another user line).
-    if (isStreaming) return
+    // Reuse both the conversation ID and the receipt when the sending tab
+    // still has them. After a reload, retry the latest persisted user turn.
+    if (isStreaming || pendingConversationLoadRef.current) return
+    const viewEpoch = viewEpochRef.current
+    const isCurrentView = () => viewEpoch === viewEpochRef.current
     const cid = conversationIdRef.current || conversationId || lastRequest?.conversationId
     if (!cid) return
     const lastUser = [...messages].reverse().find(m => m.role === 'user')
-    const message = lastRequest?.message || lastUser?.content
-    if (!message) return
+    const message = lastRequest?.apiMessage ?? lastRequest?.message ?? lastUser?.content ?? ''
+    const retryFiles = lastRequest?.attachedFiles || lastUser?.attachedFiles || []
+    if (!String(message).trim() && retryFiles.length === 0) return
     const existing = (rawMessages.length > 0)
       ? rawMessages
       : (lastRequest?.existingMessages || [])
@@ -630,34 +824,75 @@ function App() {
     setHistoryRefreshTrigger(prev => prev + 1)
     resetToFollowing()
 
+    const controller = new AbortController()
+    abortControllerRef.current = controller
     try {
-      abortControllerRef.current = new AbortController()
-      const callbacks = createStreamCallbacks({
-        setMessages, setRawMessages,
-        setConversationId: (id) => {
-          if (id) conversationIdRef.current = id
-          setConversationId(id)
-        },
-        setCanContinue,
-        setIsStreaming, setHistoryRefreshTrigger, setSubagentChildIds,
-        handleSend: null, handleLoadConversation,
-        pendingInterruptRef: null, continuationNavigatedRef, abortControllerRef: null,
-        withInterrupt: false,
-        withRetry: true,
-        onMessagesRefresh: handleRefreshFiles,
-        onFirstSse: () => setSseReceived(true),
-        ensureAssistantTail: true,
-      })
+      const callbacks = chatCallbacks(isCurrentView)
       const opts = {
         retry: true,
+        ...(lastRequest?.turnId ? { turnId: lastRequest.turnId, retry_receipt: true } : {}),
         ...resolveProviderOptions(providers, selectedProvider),
+        ...(retryFiles.length ? { attached_files: retryFiles } : {}),
       }
-      await streamChat(message, cid, callbacks, abortControllerRef.current.signal, existing, selectedProvider, opts)
+      await streamChat(message, cid, callbacks, controller.signal, existing, selectedProvider, opts)
     } catch (error) {
       if (error.name !== 'AbortError') console.error('Retry error:', error)
-      setIsStreaming(false)
+      if (isCurrentView() && abortControllerRef.current === controller) setIsStreaming(false)
     }
-  }, [lastRequest, isStreaming, selectedProvider, messages, rawMessages, conversationId, handleLoadConversation, handleRefreshFiles, providers, resetToFollowing])
+  }, [lastRequest, isStreaming, selectedProvider, messages, rawMessages, conversationId, chatCallbacks, providers, resetToFollowing])
+
+  const handleDeleteConversation = useCallback(async (targetId) => {
+    const openId = conversationIdRef.current || conversationId
+    if (openId === targetId && abortControllerRef.current) {
+      abortControllerRef.current.abort()
+      abortControllerRef.current = null
+    }
+    const result = await deleteConversation(targetId)
+    const deletedIds = deletedIdsFromResponse(result, targetId)
+    for (const id of deletedIds) {
+      draftInputsRef.current.delete(id)
+    }
+    setHistoryRefreshTrigger(prev => prev + 1)
+    const next = nextOpenConversationId(openId, parentConversationId, deletedIds)
+    if (next !== openId) {
+      if (next) await handleLoadConversation(next)
+      else handleClearRef.current?.()
+    }
+    for (const id of deletedIds) {
+      draftInputsRef.current.delete(id)
+    }
+    return deletedIds
+  }, [conversationId, parentConversationId, handleLoadConversation])
+
+  handleLoadConversationRef.current = handleLoadConversation
+  handleSendRef.current = handleSend
+  handleClearRef.current = handleClear
+
+  // Reload / shared link: open the conversation named in /c/{id}.
+  useEffect(() => {
+    const id = parseConversationId(window.location.pathname)
+    if (!id) {
+      setUrlRestorePending(false)
+      return undefined
+    }
+    let cancelled = false
+    const exactSource = historyReferenceFromUrl(window.location.search, id)
+    Promise.resolve(handleLoadConversation(id, { skipNavigate: true, followContinuation: !exactSource }))
+      .finally(() => {
+        if (!cancelled) setUrlRestorePending(false)
+      })
+    return () => { cancelled = true }
+  }, [])
+
+  useEffect(() => {
+    const onPopState = () => {
+      const id = parseConversationId(window.location.pathname)
+      if (id) handleLoadConversationRef.current?.(id, { skipNavigate: true })
+      else handleClearRef.current?.({ skipNavigate: true })
+    }
+    window.addEventListener('popstate', onPopState)
+    return () => window.removeEventListener('popstate', onPopState)
+  }, [])
 
   // ── Render ──────────────────────────────────────────────────────────────
 
@@ -707,6 +942,7 @@ function App() {
           onClick={() => setSidebarOpen(false)}
         />
       )}
+      {uploadReview && <UploadReview {...uploadReview} />}
       <Sidebar
         theme={theme}
         onToggleTheme={toggleTheme}
@@ -726,8 +962,14 @@ function App() {
         isStreaming={isStreaming}
         onFileClick={handleFileTreeClick}
         onPathDeleted={handlePathDeleted}
+        onAddToChat={(node) => {
+          if (!node?.path || node.type === 'folder') return
+          setAttachedFiles((prev) => addAttachedFile(prev, node.path))
+          inputRef.current?.focus()
+        }}
         conversationId={conversationId}
         onLoadConversation={handleLoadConversation}
+        onDeleteConversation={handleDeleteConversation}
         historyRefreshTrigger={historyRefreshTrigger}
         historyCloseTrigger={historyCloseTrigger}
         onDrawerToggle={(open) => { if (open) setShowTaskInstructions(false) }}
@@ -740,9 +982,10 @@ function App() {
         onOpenSettings={() => { setShowSettings(true); setSidebarOpen(false) }}
       />
 
-      <main className="main-content">
+      <main className="main-content" data-empty-chat={messages.length === 0 && !urlRestorePending}>
         <div className="chat-container" ref={chatContainerRef}>
-          {messages.length === 0 ? (
+          {forkError && <p className="conversation-fork-error" role="alert">{t(forkError)}</p>}
+          {messages.length === 0 && !urlRestorePending ? (
             <WelcomeScreen onExampleClick={(text) => setInputValue(text)} />
           ) : (
             <div className="messages-container">
@@ -757,12 +1000,13 @@ function App() {
                   onStopTool={handleStopTool}
                   onLoadConversation={handleLoadConversation}
                   subagentChildIds={subagentChildIds}
-                  onForkConversation={handleForkConversation}
+                  onForkConversation={viewMode === 'subagent' ? null : handleForkConversation}
                   onForkDismiss={handleForkDismiss}
                   forkWarning={forkWarning}
                   forkClickRef={forkClickRef}
                   messagesLength={messages.length}
                   appIsStreaming={isStreaming}
+                  onOpenAttachedFile={handleFileTreeClick}
                   senderLabel={
                     viewMode === 'subagent'
                       ? (msg.role === 'user' ? t('app.mainAgent') : t('app.subagent'))
@@ -818,21 +1062,39 @@ function App() {
           </div>
         )}
 
+        {viewMode !== 'subagent' && <>
+          <GoalDirectory conversationId={conversationId} onOpenConversation={handleLoadConversation}
+            onVisibleGoalChange={setDirectoryGoalId} />
+          <HistorySource conversationId={conversationId} />
+          <TaskChecklist
+            key={conversationId || 'new'}
+            conversationId={conversationId}
+            hiddenGoalId={directoryGoalId}
+            isStreaming={isStreaming}
+            onOpenConversation={handleLoadConversation}
+          />
+        </>}
+
         {viewMode !== 'subagent' && (
           <ChatInput
             ref={inputRef}
             value={inputValue}
             onChange={setInputValue}
             isStreaming={isStreaming}
-            pendingInterrupt={pendingInterrupt}
+            queuedInput={queuedInput}
+            goalSteeringPending={goalSteering.pending}
+            goalSteeringReceived={goalSteering.received}
+            goalSteeringStale={goalSteering.stale}
+            onRetrySteering={goalSteering.retry}
             messagesCount={messages.length}
             onSend={handleSend}
-            onInterruptSend={handleInterruptSend}
+            onQueueInput={handleQueueInput}
             onStop={handleStop}
-            onCancelPendingInterrupt={() => {
-              setPendingInterrupt(null)
-              pendingInterruptRef.current = null
-            }}
+            onRestoreQueuedInput={restoreQueuedInput}
+            attachedFiles={attachedFiles}
+            onAttachFile={(path) => setAttachedFiles((prev) => addAttachedFile(prev, path))}
+            onDetachFile={(path) => setAttachedFiles((prev) => removeAttachedFile(prev, path))}
+            onSearchFiles={searchWorkspaceFiles}
             onContinueInNewChat={() => {
               const userText = inputValue.trim()
               const standardCommand = 'Please use the `continue_as_new_chat` tool to hand off this task to a new chat with fresh context. ' +

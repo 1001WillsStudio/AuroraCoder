@@ -26,7 +26,6 @@ try:
 except ImportError:
     Tool = None
 from ..config import CODE_PANEL_WARN_CHARS, CODE_PANEL_WARN_ITEMS
-from ..core_tools.tool_store_client import tool_store_tool
 
 TOOLSTORE_START = "<====TOOLSTORE_START====>"
 TOOLSTORE_END   = "<====TOOLSTORE_END====>"
@@ -136,8 +135,7 @@ def _fmt_toolset(tool: Dict) -> str:
 
 
 def _fmt_mcp(tool: Dict) -> str:
-    """MCP server: show all its discovered tools as bindings."""
-    server_name = tool.get("mcp_server", tool["name"])
+    """Show the signature of the selected MCP tool."""
     transport = tool.get("transport", "stdio")
 
     lines = [
@@ -146,18 +144,6 @@ def _fmt_mcp(tool: Dict) -> str:
         "Bindings:",
     ]
 
-    # Collect all tools belonging to this MCP server from the index.
-    # We need to call tool_store(search) or access the index directly.
-    # For now, show just the tool itself — the full grouping requires
-    # the tool_store index which we access via tool_store_tool.
-
-    # Search for tools from this server
-    try:
-        raw = tool_store_tool(action="search", query=server_name)
-    except Exception:
-        raw = ""
-
-    # Fallback: show the single tool if we can't get the full list
     schema = tool.get("schema", {}).get("input_schema", {})
     props = schema.get("properties", {})
     required = schema.get("required", [])
@@ -244,9 +230,8 @@ class ToolStorePanel(Panel):
         return discover_open_tools(messages)
 
     def render(self, state):
-        if not state:
+        if not state or _raw_ts is None:
             return ""
-
 
         sections: List[str] = []
         for name in sorted(state):
@@ -254,6 +239,8 @@ class ToolStorePanel(Panel):
             try:
                 tool = json.loads(raw) if isinstance(raw, str) else raw
             except (json.JSONDecodeError, TypeError):
+                continue
+            if not isinstance(tool, dict):
                 continue
             display = _format_tool_display(tool)
             if display:

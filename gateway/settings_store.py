@@ -17,9 +17,11 @@ import json
 import logging
 import os
 from pathlib import Path
-import subprocess
 from threading import Lock
 from typing import Any, Dict, List, Optional
+
+from src import opencode_go
+from src.git_credentials import configure_github_credentials, resolve_github_token
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +50,12 @@ AGENT_MAX_ITERATIONS_UNLIMITED = "unlimited"
 UNLIMITED_AGENT_ITERATIONS = 1_000_000
 _MAX_ITERATIONS_RANGE_MSG = (
     f"max_iterations must be between {AGENT_MAX_ITERATIONS_MIN} and {AGENT_MAX_ITERATIONS_MAX}"
+)
+# Same Save-button gap as max_iterations: concurrency 50, terminal 1, tokens 10.
+_OTHER_INT_RANGES = (
+    ("agent", "max_tool_concurrency", 1, 20, "max_tool_concurrency must be between 1 and 20"),
+    ("agent", "terminal_max_output", 1000, 100000, "terminal_max_output must be between 1000 and 100000"),
+    ("web_secondary", "max_tokens", 256, 32768, "max_tokens must be between 256 and 32768"),
 )
 
 
@@ -92,14 +100,7 @@ def get_all_settings() -> Dict[str, Any]:
     # Re-read after migrations so callers see the renamed keys
     with _lock:
         raw = _load_raw()
-    data = _deep_copy(raw)
-    # Replace api_key strings with booleans: True = configured, absent = not
-    for k in list(data.get("api_keys", {})):
-        data["api_keys"][k] = bool(data["api_keys"][k])
-    for cp in data.get("custom_providers", []):
-        if isinstance(cp, dict):
-            cp["api_key"] = bool(cp.get("api_key"))
-    return data
+    return _public_settings(raw)
 
 
 def get_setting(key: str, default: Any = None) -> Any:
@@ -121,10 +122,19 @@ def update_settings(partial: Dict[str, Any]) -> Dict[str, Any]:
 
     Raises:
         ValueError: if ``other.agent.max_iterations`` is present and not an
-            integer in ``[5, 200]`` or the sentinel ``"unlimited"``.
-            The on-disk file is not written.
+            integer in ``[5, 200]`` or the sentinel ``"unlimited"``, or if
+            concurrency / terminal output / web-secondary tokens are outside
+            the ranges advertised on the Settings inputs. The on-disk file
+            is not written.
     """
     _validate_agent_max_iterations(partial)
+    _validate_other_int_ranges(partial)
+    other = partial.get("other")
+    agent = other.get("agent") if isinstance(other, dict) else None
+    if isinstance(agent, dict) and "context_compaction" in agent:
+        mode = agent["context_compaction"]
+        if mode not in ("off", "conservative", "balanced", "compact"):
+            raise ValueError("Unknown context compaction mode")
     with _lock:
         current = _load_raw()
 
@@ -160,15 +170,41 @@ def update_settings(partial: Dict[str, Any]) -> Dict[str, Any]:
         _prune_empty(current)
         _save_raw(current)
 
-        # Return the SAME masked format as GET /api/settings.
-        # Never leak real API keys in responses.
-        data = _deep_copy(current)
-        for k in list(data.get("api_keys", {})):
-            data["api_keys"][k] = bool(data["api_keys"][k])
-        for cp in data.get("custom_providers", []):
-            if isinstance(cp, dict):
-                cp["api_key"] = bool(cp.get("api_key"))
+        return _public_settings(current)
+
+
+def _public_settings(raw: Dict[str, Any]) -> Dict[str, Any]:
+    data = _deep_copy(raw)
+    for key, value in data.get("api_keys", {}).items():
+        data["api_keys"][key] = bool(value)
+    for custom in data.get("custom_providers", []):
+        if isinstance(custom, dict):
+            custom["api_key"] = bool(custom.get("api_key"))
+
+    override = data.get("provider_overrides", {}).get("opencode", {})
+    base_url = override.get("base_url") or opencode_go.BASE_URL
+    if not opencode_go.is_go_url(base_url):
         return data
+
+    # Show the current model IDs for saved selections, even before the next save.
+    provider_models = data.get("provider_models", {})
+    if "opencode" in provider_models:
+        saved = {
+            entry["id"] if isinstance(entry, dict) else entry: entry
+            for entry in provider_models["opencode"]
+        }
+        current = {}
+        for model in saved:
+            model = opencode_go.chat_model(base_url, model)
+            current[model] = saved.get(model, {"id": model})
+        provider_models["opencode"] = list(current.values())
+
+    other = data.get("other", {})
+    for section, key in (("agent", "default_model"), ("web_secondary", "model")):
+        selection = other.get(section, {}).get(key)
+        if isinstance(selection, dict) and selection.get("provider") == "opencode":
+            selection["model"] = opencode_go.chat_model(base_url, selection.get("model", ""))
+    return data
 
 
 # Provider-family mapping for backward compatibility.
@@ -301,6 +337,9 @@ def get_api_key(provider_id: str) -> str:
     with _lock:
         raw = _load_raw()
 
+    if provider_id.lower() == "github":
+        return resolve_github_token(raw)
+
     # 1) Check custom_providers first
     for cp in raw.get("custom_providers", []):
         if isinstance(cp, dict) and cp.get("id") == provider_id:
@@ -315,17 +354,11 @@ def get_api_key(provider_id: str) -> str:
         return settings_val
 
 
-    # 3) Fall back to environment variable (supports _API_KEY and GitHub's _TOKEN convention)
+    # 3) Fall back to environment variable
     env_var = f"{provider_id.upper()}_API_KEY"
     env_val = os.environ.get(env_var, "")
     if env_val:
         return env_val
-
-    # Special case: GITHUB_TOKEN
-    if provider_id.lower() == "github":
-        github_token = os.environ.get("GITHUB_TOKEN", "")
-        if github_token:
-            return github_token
 
     return ""
 
@@ -333,24 +366,8 @@ def get_api_key(provider_id: str) -> str:
 # ── GitHub auth ─────────────────────────────────────────────────────────────
 
 def configure_github_auth():
-    """If a GitHub PAT is saved in settings, configure git so that push/clone
-    to github.com works without prompting for credentials.
-
-    Uses the same url.insteadOf trick as docker/entrypoint.sh.
-    Safe to call repeatedly — git config is idempotent."""
-    token = get_api_key("github")
-    if not token:
-        return
-    try:
-        subprocess.run(
-            ["git", "config", "--global",
-             f"url.https://oauth2:{token}@github.com/.insteadOf",
-             "https://github.com/"],
-            check=True, capture_output=True, text=True, timeout=10,
-        )
-        logger.info("GitHub auth: configured for all github.com repos (via settings).")
-    except Exception as exc:
-        logger.warning(f"GitHub auth: git config failed — {exc}")
+    """Use configured credentials for GitHub without embedding tokens in Git URLs."""
+    configure_github_credentials(SETTINGS_PATH)
 
 
 def get_custom_providers() -> List[Dict[str, Any]]:
@@ -432,6 +449,23 @@ def _validate_agent_max_iterations(partial: Dict[str, Any]) -> None:
         return
     if n < AGENT_MAX_ITERATIONS_MIN or n > AGENT_MAX_ITERATIONS_MAX:
         raise ValueError(_MAX_ITERATIONS_RANGE_MSG)
+
+
+def _validate_other_int_ranges(partial: Dict[str, Any]) -> None:
+    """Raise ValueError if concurrency / terminal / token fields are out of range."""
+    other = partial.get("other")
+    if not isinstance(other, dict):
+        return
+    for section, key, lo, hi, msg in _OTHER_INT_RANGES:
+        block = other.get(section)
+        if not isinstance(block, dict) or key not in block:
+            continue
+        try:
+            n = _parse_agent_max_iterations(block[key])
+        except ValueError:
+            raise ValueError(msg) from None
+        if n is not None and (n < lo or n > hi):
+            raise ValueError(msg)
 
 
 def clamp_agent_max_iterations(raw: Any, default: int = 30) -> int:

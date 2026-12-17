@@ -1,0 +1,71 @@
+.upload-review {
+  width: 540px;
+  max-height: 80vh;
+  margin: auto;
+  padding: 22px 24px;
+  color: var(--text-primary);
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-lg);
+  font-size: 14px;
+}
+
+.upload-review[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.upload-review::backdrop { background: rgba(0, 0, 0, 0.52); }
+.upload-review header, .upload-review footer, .upload-review label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.upload-review h2 { flex: 1; font-size: 18px; }
+.upload-review header > svg { color: var(--accent-primary); }
+.upload-review p, .upload-review small { color: var(--text-secondary); }
+.upload-review .upload-project-name {
+  font: 13px var(--font-mono);
+  margin: 12px 0 6px;
+  overflow-wrap: anywhere;
+}
+.upload-review #upload-review-summary {
+  color: var(--text-primary);
+  margin-bottom: 4px;
+  font-weight: 600;
+}
+
+.upload-review ul {
+  list-style: none;
+  overflow-y: auto;
+  margin: 16px 0;
+  padding: 0 12px;
+  background: var(--bg-primary);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+}
+.upload-review li + li { border-top: 1px solid var(--border-subtle); }
+.upload-review label { padding: 10px 0; overflow-wrap: anywhere; }
+.upload-review label svg { flex: none; color: var(--text-tertiary); }
+.upload-review label:has(input), .upload-review input { cursor: pointer; }
+.upload-review input { flex: none; width: 14px; height: 14px; accent-color: var(--accent-primary); }
+.upload-review code { font: 13px var(--font-mono); }
+.upload-review small { display: block; font-size: 12px; }
+
+.upload-review button {
+  padding: 8px 14px;
+  font: inherit;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.upload-review button:hover { background: var(--bg-hover); }
+.upload-review header button { display: flex; padding: 6px; }
+.upload-review footer { justify-content: flex-end; }
+.upload-review footer button:last-child { background: var(--accent-primary); color: var(--accent-text); }
+.upload-review footer button:last-child:hover { filter: brightness(1.08); }
+.upload-review button:disabled { opacity: 0.5; cursor: not-allowed; }

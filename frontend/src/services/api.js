@@ -4,7 +4,7 @@
  * Handles communication with the FastAPI backend, including SSE streaming.
  */
 import { getAuthHeader, clearToken } from '../utils/auth.js';
-import { workspaceUploadEntries } from '../utils/workspaceUpload.js';
+import { newConversationId } from '../utils/uuid.js';
 
 const API_BASE = '/api'
 
@@ -91,6 +91,81 @@ function parseSSEEvents(text) {
   return events
 }
 
+class IncompleteStreamError extends Error {
+  constructor(cause) {
+    super('The connection ended before AuroraCoder reported the result.', { cause })
+    this.name = 'IncompleteStreamError'
+  }
+}
+
+async function readConversationEvents(response, callbacks) {
+  if (!response.body) throw new IncompleteStreamError()
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let lastSeq = 0
+  let needsFullRefresh = false
+  try {
+    while (true) {
+      let chunk
+      try {
+        chunk = await reader.read()
+      } catch (error) {
+        if (error.name === 'AbortError') throw error
+        throw new IncompleteStreamError(error)
+      }
+      if (chunk.done) throw new IncompleteStreamError()
+      buffer += decoder.decode(chunk.value, { stream: true })
+      const parts = buffer.split('\n\n')
+      buffer = parts.pop() || ''
+      for (const part of parts) {
+        for (const { type, data } of parseSSEEvents(part)) {
+          switch (type) {
+            case 'delta':
+              if (data.seq && data.seq !== lastSeq + 1) needsFullRefresh = true
+              lastSeq = data.seq || lastSeq
+              if (!needsFullRefresh) callbacks.onDelta?.(data.delta, data.status)
+              break
+            case 'messages':
+              lastSeq = data.seq || lastSeq
+              needsFullRefresh = false
+              callbacks.onMessages?.(data.messages, data.status, data)
+              break
+            case 'subagent_event':
+              callbacks.onSubagentEvent?.(data)
+              break
+            case 'goal_run':
+              callbacks.onGoalRun?.(data)
+              break
+            case 'done':
+            case 'error':
+              if (type === 'done') callbacks.onDone?.(data)
+              else callbacks.onError?.(data)
+              await reader.cancel().catch(() => {})
+              return
+          }
+        }
+      }
+    }
+  } finally {
+    reader.releaseLock()
+  }
+}
+
+async function attachConversationStream(conversationId, callbacks, signal, { turnId, confirm = false } = {}) {
+  const suffix = turnId ? `?turn_id=${encodeURIComponent(turnId)}` : ''
+  const response = await fetch(`${API_BASE}/conversations/${encodeURIComponent(conversationId)}/stream${suffix}`, {
+    signal, headers: _headers(),
+  })
+  if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`)
+  if (confirm) callbacks.onConversationId?.(response.headers.get('X-Conversation-ID') || conversationId)
+  await readConversationEvents(response, callbacks)
+}
+
+function canReattach(error, conversationId, signal) {
+  return error instanceof IncompleteStreamError && conversationId && !signal?.aborted
+}
+
 /**
  * Stream chat responses from the API
  * 
@@ -98,7 +173,7 @@ function parseSSEEvents(text) {
  * @param {string|null} conversationId - Optional conversation ID to continue
  * @param {object} callbacks - Event callbacks
  * @param {AbortSignal} signal - Optional abort signal
- * @param {array|null} existingMessages - Optional: existing raw messages to continue from (for interrupt/resume)
+ * @param {array|null} existingMessages - Optional raw history for a follow-up or resume
  * @param {string|null} provider - Optional: model provider to use
  */
 export async function streamChat(message, conversationId, callbacks, signal, existingMessages = null, provider = null, options = {}) {
@@ -106,113 +181,78 @@ export async function streamChat(message, conversationId, callbacks, signal, exi
   const t0 = performance.now()
   _tlog('streamChat() called', seq)
 
-  const { onMessages, onDone, onError, onSubagentEvent, onDelta, onConversationId } = callbacks
-  let _lastSeq = 0
-  let _needsFullRefresh = false
+  const { onError, onConversationId } = callbacks
+  const { turnId = newConversationId(), ...requestOptions } = options
   
   const requestBody = {
     message,
-    conversation_id: conversationId || null,
+    conversation_id: conversationId || newConversationId(),
     messages: existingMessages,
+    prefer_saved_history: true,
+    wait_for_current_turn: true,
     provider: provider,
     provider_id: options.provider_id || null,
     model: options.model || null,
-    ...options
+    ...requestOptions
   }
 
   _tlog('request body built, JSON.stringify next', seq, t0)
   const bodyJson = JSON.stringify(requestBody)
   _tlog(`JSON.stringify done (${(bodyJson.length / 1024).toFixed(1)}KB)`, seq, t0)
 
+  const recoverBeforeHeaders = async error => {
+    if (signal?.aborted) throw error
+    try {
+      await attachConversationStream(requestBody.conversation_id, callbacks, signal, { turnId, confirm: true })
+    } catch (reconnectError) {
+      throw signal?.aborted ? reconnectError : error
+    }
+  }
+
   try {
     _tlog('fetch() about to fire', seq, t0)
-    const response = await fetch(`${API_BASE}/chat`, {
-      method: 'POST',
-      headers: _headers({ 'Content-Type': 'application/json' }),
-      body: bodyJson,
-      signal
-    })
+    let response
+    try {
+      response = await fetch(`${API_BASE}/chat`, {
+        method: 'POST',
+        headers: _headers({ 'Content-Type': 'application/json', 'X-Aurora-Turn-ID': turnId }),
+        body: bodyJson,
+        signal,
+      })
+    } catch (error) {
+      if (!(error instanceof TypeError)) throw error
+      await recoverBeforeHeaders(error)
+      return
+    }
     _tlog(`fetch() resolved, status=${response.status}`, seq, t0)
     console.log('[streamChat] Response status:', response.status)
     const headerCid = response.headers.get('X-Conversation-ID')
     if (headerCid) onConversationId?.(headerCid)
     
     if (!response.ok) {
-      throw new Error(`HTTP error! status: ${response.status}`)
+      if (response.status === 409) {
+        const result = await response.json().catch(() => ({}))
+        if (result.detail?.code === 'conversation_workspace_conflict') throw new Error(result.detail.message)
+        if (requestOptions.retry_receipt && typeof result.detail === 'string') throw new Error(result.detail)
+      }
+      const error = new Error(`HTTP error! status: ${response.status}`)
+      if (response.status !== 502 && response.status !== 504) throw error
+      await recoverBeforeHeaders(error)
+      return
     }
 
-    const reader = response.body.getReader()
-    const decoder = new TextDecoder()
-    let buffer = ''
-    let firstChunk = true
-
-    while (true) {
-      const { done, value } = await reader.read()
-      
-      if (done) {
-        _tlog('stream done', seq, t0)
-        console.log('[streamChat] Stream done')
-        break
-      }
-
-      if (firstChunk) {
-        _tlog('first SSE chunk received', seq, t0)
-        firstChunk = false
-      }
-      
-      buffer += decoder.decode(value, { stream: true })
-      
-      // Split on double newlines (SSE event separator)
-      const parts = buffer.split('\n\n')
-      buffer = parts.pop() || ''
-      
-      for (const part of parts) {
-        if (!part.trim()) continue
-        
-        const events = parseSSEEvents(part)
-        
-        for (const event of events) {
-          if (event.type !== 'messages') {
-            console.log('[streamChat] Event:', event.type)
-          }
-          
-          switch (event.type) {
-            case 'delta':
-              if (event.data.seq && event.data.seq !== _lastSeq + 1) {
-                _needsFullRefresh = true;
-              }
-              _lastSeq = event.data.seq || _lastSeq;
-              if (!_needsFullRefresh) {
-                onDelta?.(event.data.delta, event.data.status);
-              }
-              break;
-
-            case 'messages':
-              _lastSeq = event.data.seq || _lastSeq;
-              _needsFullRefresh = false;
-              onMessages?.(event.data.messages, event.data.status, event.data);
-              break;
-
-            case 'done':
-              onDone?.(event.data);
-              break;
-
-            case 'error':
-              onError?.(event.data);
-              break;
-
-            case 'subagent_event':
-              onSubagentEvent?.(event.data);
-              break;
-          }
-        }
-      }
+    try {
+      await readConversationEvents(response, callbacks)
+    } catch (error) {
+      const acceptedId = headerCid || requestBody.conversation_id
+      if (!canReattach(error, acceptedId, signal)) throw error
+      await attachConversationStream(acceptedId, callbacks, signal, { turnId, confirm: !headerCid })
     }
     
   } catch (error) {
     _tlog(`error: ${error.name} — ${error.message}`, seq, t0)
     console.error('[streamChat] Error:', error)
-    if (error.name === 'AbortError') {
+    if (error.name === 'AbortError' || signal?.aborted) {
       throw error
     }
     onError?.({ message: error.message, type: error.name })
@@ -303,12 +343,128 @@ export async function listConversations(filters = {}) {
  * Get a full conversation (metadata + messages).
  * @param {string} conversationId
  */
-export async function getConversation(conversationId) {
-  const response = await fetch(`${API_BASE}/conversations/${conversationId}`, { headers: _headers() })
+export async function getConversation(conversationId, signal) {
+  const response = await fetch(`${API_BASE}/conversations/${conversationId}`, { headers: _headers(), signal })
   if (!response.ok) {
     throw new Error(`HTTP error! status: ${response.status}`)
   }
   return response.json()
+}
+
+export async function readTask(conversationId, signal) {
+  const response = await fetch(`${API_BASE}/conversations/${encodeURIComponent(conversationId)}/task`, {
+    signal, headers: _headers(),
+  })
+  if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`)
+  return response.json()
+}
+
+async function goalResponse(path, options = {}) {
+  const response = await fetch(`${API_BASE}${path}`, { ...options, headers: _headers(options.headers) })
+  if (!response.ok) {
+    const error = new Error(`Goal request failed (${response.status})`)
+    error.status = response.status
+    throw error
+  }
+  return response.json()
+}
+
+export function listGoals({ query = '', status = '', cursor }, signal) {
+  const params = new URLSearchParams({ q: query })
+  if (status) params.set('status', status)
+  if (cursor) params.set('cursor', cursor)
+  return goalResponse(`/goals?${params}`, { signal })
+}
+
+export function readGoal(goalId, signal) {
+  return goalResponse(`/goals/${encodeURIComponent(goalId)}`, { signal })
+}
+
+export function getGoalActivity(goalId, cursor, signal) {
+  const query = cursor ? `?${new URLSearchParams({ cursor })}` : ''
+  return goalResponse(`/goals/${encodeURIComponent(goalId)}/activity${query}`, { signal })
+}
+
+export function saveNewGoal(conversationId, objective, criteria) {
+  return goalResponse(`/conversations/${encodeURIComponent(conversationId)}/task?create_only=true`, {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ objective, criteria }),
+  })
+}
+
+export function resumeGoal(goal) {
+  return goalResponse(`/conversations/${encodeURIComponent(goal.conversation_id)}/task/resume`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ goal_id: goal.id, revision: goal.revision }),
+  })
+}
+
+export function pauseGoal(goal) {
+  return goalResponse(`/goals/${encodeURIComponent(goal.id)}/pause`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ conversation_id: goal.conversation_id, revision: goal.revision,
+      expected_run_id: goal.active_run_id ?? null }),
+  })
+}
+
+export function readHistorySource(reference, signal) {
+  const params = new URLSearchParams(reference)
+  return goalResponse(`/history/source?${params}`, { signal })
+}
+
+export async function searchSavedHistory(query, signal) {
+  const params = new URLSearchParams({ q: query })
+  const exact = await goalResponse(`/history/search?${params}`, { signal })
+  if (exact.matches?.length || signal?.aborted || /[\r\n]/.test(query) || !/\S\s+\S/.test(query)) return exact
+  params.set('match', 'keywords')
+  const related = await goalResponse(`/history/search?${params}`, { signal })
+  return { ...related, keywords: true }
+}
+
+export function forkConversation(conversationId, { receipt, before, expectedMessage }) {
+  return goalResponse(`/conversations/${encodeURIComponent(conversationId)}/fork`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ receipt, before_user_message: before, expected_message: expectedMessage }),
+  })
+}
+
+export async function submitTaskSteering(conversationId, { receipt, message, attachedFiles, goalId, runId }) {
+  const response = await fetch(`${API_BASE}/conversations/${encodeURIComponent(conversationId)}/task/steering`, {
+    method: 'POST',
+    headers: _headers({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ receipt, message, attached_files: attachedFiles, goal_id: goalId, expected_run_id: runId }),
+  })
+  const result = await response.json().catch(() => null)
+  if (response.ok && result?.receipt === receipt) return 'accepted'
+  if (response.status === 409) {
+    const code = result?.detail?.code
+    if (goalId && ['no_active_goal', 'goal_replaced', 'run_replaced'].includes(code)) return 'stale'
+    if (code === 'no_active_goal') return 'no-goal'
+    if (code === 'receipt_conflict') return 'rejected'
+  }
+  if (response.status === 400 || response.status === 422) return 'rejected'
+  throw new Error('Could not confirm Goal steering receipt.')
+}
+
+/**
+ * Delete a conversation and its descendant subagent chats.
+ * @param {string} conversationId
+ */
+export async function deleteConversation(conversationId) {
+  const response = await fetch(`${API_BASE}/conversations/${encodeURIComponent(conversationId)}`, {
+    method: 'DELETE',
+    headers: _headers(),
+  })
+  let data = {}
+  try {
+    data = await response.json()
+  } catch {
+    data = {}
+  }
+  if (!response.ok) {
+    const detail = data.detail || `HTTP error! status: ${response.status}`
+    throw new Error(typeof detail === 'string' ? detail : `HTTP error! status: ${response.status}`)
+  }
+  return data
 }
 
 /**
@@ -333,58 +489,16 @@ export async function getActiveStreams() {
  * @param {AbortSignal} signal
  */
 export async function resumeStream(conversationId, callbacks, signal) {
-  const { onMessages, onDone, onError, onSubagentEvent, onDelta } = callbacks
-
   try {
-    const response = await fetch(`${API_BASE}/conversations/${conversationId}/stream`, { signal, headers: _headers() })
-
-    if (!response.ok) {
-      throw new Error(`HTTP error! status: ${response.status}`)
-    }
-
-    const reader = response.body.getReader()
-    const decoder = new TextDecoder()
-    let buffer = ''
-
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-
-      buffer += decoder.decode(value, { stream: true })
-      const parts = buffer.split('\n\n')
-      buffer = parts.pop() || ''
-
-      for (const part of parts) {
-        if (!part.trim()) continue
-        const events = parseSSEEvents(part)
-        for (const event of events) {
-          switch (event.type) {
-            case 'delta':
-              onDelta?.(event.data.delta, event.data.status);
-              break;
-
-            case 'messages':
-              onMessages?.(event.data.messages, event.data.status, event.data);
-              break;
-
-            case 'done':
-              onDone?.(event.data);
-              break;
-
-            case 'error':
-              onError?.(event.data);
-              break;
-
-            case 'subagent_event':
-              onSubagentEvent?.(event.data);
-              break;
-          }
-        }
-      }
+    try {
+      await attachConversationStream(conversationId, callbacks, signal)
+    } catch (error) {
+      if (!canReattach(error, conversationId, signal)) throw error
+      await attachConversationStream(conversationId, callbacks, signal)
     }
   } catch (error) {
-    if (error.name === 'AbortError') throw error
-    onError?.({ message: error.message, type: error.name })
+    if (error.name === 'AbortError' || signal?.aborted) throw error
+    callbacks.onError?.({ message: error.message, type: error.name })
     throw error
   }
 }
@@ -393,6 +507,16 @@ export async function resumeStream(conversationId, callbacks, signal) {
 // ============================================================================
 // Workspace API
 // ============================================================================
+
+/**
+ * Find workspace files by name or path (not capped at tree depth).
+ */
+export async function searchWorkspaceFiles(query, limit = 24) {
+  const params = new URLSearchParams({ q: query || '', limit: String(limit) })
+  const response = await fetch(`${API_BASE}/files/search?${params}`, { headers: _headers() })
+  if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`)
+  return response.json()
+}
 
 /**
  * Get workspace info (docker mode, path, file count)
@@ -405,32 +529,124 @@ export async function getWorkspaceInfo() {
   return response.json()
 }
 
+async function _readErrorDetail(response, fallback) {
+  const err = await response.json().catch(() => ({}))
+  const detail = err.detail || err.error
+  return typeof detail === 'string' && detail
+    ? detail
+    : (fallback || `HTTP error! status: ${response.status}`)
+}
+
 /**
- * Upload a folder to the workspace (the user selects a folder via webkitdirectory).
- *
- * The entire folder is compressed into a single zip archive client-side, then
- * sent as one file.  This avoids Starlette's per-request multipart limits
- * (max_files, max_part_size) and drastically cuts upload size/time.
- *
- * Every selected file is packed, including paths a folder .gitignore
- * would exclude.  Multiple projects can be uploaded — each lands in
- * its own subfolder under the workspace (named after the selected folder).
- *
- * @param {FileList} fileList - Files from a webkitdirectory input
+ * Query string for GET /api/files/tree. First paint is max_depth=5;
+ * a folder click uses path + max_depth=1.
  */
-export async function uploadWorkspace(fileList) {
+export function fileTreeUrl({ path, maxDepth } = {}) {
+  const params = new URLSearchParams()
+  if (path) params.set('path', path)
+  if (maxDepth != null) params.set('max_depth', String(maxDepth))
+  const qs = params.toString()
+  return `${API_BASE}/files/tree${qs ? `?${qs}` : ''}`
+}
+
+/** List the workspace tree. Always sends the auth header when a token exists. */
+export async function getFileTree(options = {}) {
+  const response = await fetch(fileTreeUrl(options), { headers: _headers() })
+  if (!response.ok) throw new Error(await _readErrorDetail(response, 'Failed to load file tree'))
+  return response.json()
+}
+
+/** Read a workspace file for the code panel. */
+export async function readWorkspaceFile(filePath) {
+  const response = await fetch(
+    `${API_BASE}/files/read?file_path=${encodeURIComponent(filePath)}`,
+    { headers: _headers() },
+  )
+  if (!response.ok) throw new Error(await _readErrorDetail(response, 'Failed to read file'))
+  return response.json()
+}
+
+/** Agent diffs for the conversation's touched files. */
+export async function getFileDiffs(conversationId, signal) {
+  const response = await fetch(
+    `${API_BASE}/files/diff?conversation_id=${encodeURIComponent(conversationId)}`,
+    { signal, headers: _headers() },
+  )
+  if (!response.ok) throw new Error(await _readErrorDetail(response, 'Failed to load file diffs'))
+  return response.json()
+}
+
+/** Delete a file or folder in the workspace. */
+export async function deleteWorkspacePath(path) {
+  const response = await fetch(`${API_BASE}/files/delete`, {
+    method: 'POST',
+    headers: _headers({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ path }),
+  })
+  if (!response.ok) throw new Error(await _readErrorDetail(response, 'Failed to delete'))
+  return response.json()
+}
+
+function triggerBrowserDownload(blob, filename) {
+  const objectUrl = URL.createObjectURL(blob)
+  try {
+    const a = document.createElement('a')
+    a.href = objectUrl
+    a.download = filename
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+  } finally {
+    URL.revokeObjectURL(objectUrl)
+  }
+}
+
+async function downloadAuthorizedFile(url, filename, fallback) {
+  const response = await fetch(url, { headers: _headers() })
+  if (!response.ok) throw new Error(await _readErrorDetail(response, fallback))
+  triggerBrowserDownload(await response.blob(), filename)
+}
+
+/**
+ * Download a workspace file. A raw ``<a href>`` cannot send the Bearer
+ * token, so this fetches a blob with auth headers and saves it locally.
+ */
+export async function downloadWorkspaceFile(filePath, filename) {
+  await downloadAuthorizedFile(
+    `${API_BASE}/files/download?file_path=${encodeURIComponent(filePath)}`,
+    filename || 'download',
+    'Download failed',
+  )
+}
+
+/** Export a workspace folder as a zip (same blob+auth path as download). */
+export async function exportWorkspaceFolder(folderPath, filename) {
+  await downloadAuthorizedFile(
+    `${API_BASE}/files/export?folder_path=${encodeURIComponent(folderPath)}`,
+    filename || 'folder.zip',
+    'Export failed',
+  )
+}
+
+/** Discover models for a provider. Key is resolved server-side. */
+export async function discoverProviderModels(providerId) {
+  const response = await fetch(
+    `${API_BASE}/discover-models?provider_id=${encodeURIComponent(providerId)}`,
+    { headers: _headers() },
+  )
+  if (!response.ok) throw new Error(await _readErrorDetail(response, `HTTP ${response.status}`))
+  return response.json()
+}
+
+/** Review exclusions first, then send a single authenticated ZIP in bounded read batches. */
+export async function uploadWorkspace(fileList, review) {
+  const { workspaceUploadEntries } = await import('../utils/workspaceUpload.js')
+  const selection = await workspaceUploadEntries(fileList, review)
+  if (!selection) return null
+  const { projectName, entries: toZip } = selection
   const { default: JSZip } = await import('jszip')
-
-  const files = Array.from(fileList)
-
-  // Derive the project folder name from the first file's path
-  // webkitRelativePath is "FolderName/sub/path/file.ext"
-  const projectName = (files[0]?.webkitRelativePath || '').split('/')[0] || 'project'
-
-  // Build zip — read files in parallel batches for speed
   const zip = new JSZip()
   const BATCH = 200
-  const toZip = workspaceUploadEntries(files)
 
   for (let i = 0; i < toZip.length; i += BATCH) {
     const batch = toZip.slice(i, i + BATCH)
@@ -455,7 +671,7 @@ export async function uploadWorkspace(fileList) {
     const err = await response.json().catch(() => ({ detail: 'Upload failed' }))
     throw new Error(err.detail || `HTTP error! status: ${response.status}`)
   }
-    return response.json()
+  return response.json()
 }
 
 // ============================================================================

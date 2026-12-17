@@ -1,8 +1,8 @@
-import React, { useState, useEffect } from 'react'
+import React, { useState, useEffect, useRef } from 'react'
 import { X, Plus, Trash2, Save, RefreshCw, Shield, Globe, LogOut, ExternalLink, Wrench, ChevronDown, ChevronRight, Search } from 'lucide-react'
-import { getSettings, updateSettings, getProviders, getToolStoreStatus, refreshToolStore, getMemories, deleteMemory } from '../services/api'
+import { getSettings, updateSettings, getProviders, getToolStoreStatus, refreshToolStore, getMemories, deleteMemory, discoverProviderModels } from '../services/api'
 import { isAuthRequired, isAuthenticated, logout as authLogout, clearToken } from '../utils/auth.js'
-import { encodeStoredApiKey, isUnlimitedMaxIterations, validateMaxIterations, MAX_ITERATIONS_UNLIMITED } from '../utils/settingsValidation.js'
+import { encodeStoredApiKey, isUnlimitedMaxIterations, validateMaxIterations, validateSettingsIntRanges, validateCustomProviderBaseUrl, MAX_ITERATIONS_UNLIMITED } from '../utils/settingsValidation.js'
 import useLanguage from '../hooks/useLanguage'
 import { LANG_LABELS } from '../i18n/translations'
 import '../styles/settings.css'
@@ -45,7 +45,7 @@ export default function SettingsPanel({ isOpen, onClose }) {
    *  Must be kept in sync with MODEL_PROVIDERS in src/config.py. */
   const BUILTIN_PROVIDERS = [
     { id: 'deepseek', name: 'DeepSeek', base_url: 'https://api.deepseek.com/v1', builtin: true },
-    { id: 'opencode', name: 'OpenCode', base_url: 'https://opencode.ai/zen/go/v1', builtin: true },
+    { id: 'opencode', name: 'OpenCode Go', base_url: 'https://opencode.ai/inference/go/openai/v1', builtin: true },
     { id: 'nvidia',  name: 'NVIDIA NIM', base_url: 'https://integrate.api.nvidia.com/v1', builtin: true },
   ]
 
@@ -116,6 +116,50 @@ export default function SettingsPanel({ isOpen, onClose }) {
     if (!isOpen || memoryBrowserCollapsed) return
     loadMemories()
   }, [isOpen, memoryBrowserCollapsed])
+
+  const dialogRef = useRef(null)
+
+  // Take focus when the dialog opens (the gear otherwise keeps it) and
+  // trap Tab so + New Chat / Upload behind the overlay cannot be reached.
+  useEffect(() => {
+    if (!isOpen) return undefined
+    const dialog = dialogRef.current
+    const previouslyFocused = typeof document !== 'undefined' ? document.activeElement : null
+    const tabbable = () => dialog
+      ? [...dialog.querySelectorAll(
+          'a[href],button:not([disabled]),textarea:not([disabled]),input:not([disabled]),select:not([disabled]),[tabindex]:not([tabindex="-1"])'
+        )]
+      : []
+    const focusFirst = () => {
+      const first = tabbable()[0]
+      ;(first || dialog)?.focus()
+    }
+    focusFirst()
+    const frame = requestAnimationFrame(focusFirst)
+    const onKeyDown = (event) => {
+      if (event.key !== 'Tab' || !dialog) return
+      const list = tabbable()
+      if (!list.length) {
+        event.preventDefault()
+        dialog.focus()
+        return
+      }
+      const firstEl = list[0]
+      const lastEl = list[list.length - 1]
+      const leaving = event.shiftKey
+        ? event.target === firstEl || !dialog.contains(event.target)
+        : event.target === lastEl || !dialog.contains(event.target)
+      if (!leaving) return
+      event.preventDefault()
+      ;(event.shiftKey ? lastEl : firstEl).focus()
+    }
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      cancelAnimationFrame(frame)
+      document.removeEventListener('keydown', onKeyDown)
+      previouslyFocused?.focus?.()
+    }
+  }, [isOpen])
 
   const handleDeleteMemory = async (memoryId) => {
     try {
@@ -190,12 +234,7 @@ export default function SettingsPanel({ isOpen, onClose }) {
     setDiscoverError(prev => ({ ...prev, [providerId]: '' }))
     setDiscoveredModels(prev => ({ ...prev, [providerId]: [] }))
     try {
-      const resp = await fetch(`/api/discover-models?provider_id=${encodeURIComponent(providerId)}`)
-      if (!resp.ok) {
-        const data = await resp.json().catch(() => ({}))
-        throw new Error(data.detail || `HTTP ${resp.status}`)
-      }
-      const data = await resp.json()
+      const data = await discoverProviderModels(providerId)
       setDiscoveredModels(prev => ({ ...prev, [providerId]: data.models || [] }))
       setExpandedProvider(providerId)
     } catch (err) {
@@ -236,17 +275,21 @@ export default function SettingsPanel({ isOpen, onClose }) {
   // and stays unused. encodeStoredApiKey keeps an already-stored secret
   // when the box is empty (the real key is never sent back to the browser).
   // HTML min/max on number inputs are not checked by this button (no form
-  // submit), so Max Iterations Per Turn is validated here before PUT.
+  // submit), so advertised ranges are validated here before PUT.
   const handleSave = async () => {
-    const iterErr = validateMaxIterations(settings?.other?.agent?.max_iterations)
-    if (iterErr) {
-      setMessage({ type: 'error', text: t(iterErr) })
+    const validationError =
+      validateMaxIterations(settings?.other?.agent?.max_iterations) ||
+      validateSettingsIntRanges(settings) ||
+      custom.map(c => validateCustomProviderBaseUrl(c.base_url)).find(Boolean)
+    if (validationError) {
+      setMessage({ type: 'error', text: t(validationError) })
       return
     }
     setSaving(true); setMessage(null)
     try {
-      // Prune empty custom providers
-      const cp = (settings.custom_providers || []).filter(c => c.name?.trim() || c.base_url?.trim())
+      const cp = custom
+        .map(c => ({ ...c, base_url: c.base_url?.trim() }))
+        .filter(c => c.name?.trim() || c.base_url)
       for (const c of cp) {
         const encoded = encodeStoredApiKey(c.api_key, c._key_configured)
         if (encoded === undefined) c.api_key = ''
@@ -280,6 +323,9 @@ export default function SettingsPanel({ isOpen, onClose }) {
         provider_models: settings.provider_models || {},
       })
       setMessage({ type: 'success', text: t('msg.saved') })
+      // Apply Default Model to the sidebar immediately; the delayed
+      // refresh still waits for provider clients (API keys) to settle.
+      window.dispatchEvent(new Event('providers-changed'))
       setTimeout(async () => { try { const p = await getProviders(); setProviders(p.providers || []); window.dispatchEvent(new Event('providers-changed')) } catch {} }, 800)
     } catch { setMessage({ type: 'error', text: t('msg.saveFailed') }) }
     finally { setSaving(false) }
@@ -320,11 +366,20 @@ export default function SettingsPanel({ isOpen, onClose }) {
 
   return (
     <div className="settings-overlay" onClick={onClose}>
-      <div className="settings-modal" onClick={e => e.stopPropagation()} data-testid="settings-panel">
+      <div
+        className="settings-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="settings-dialog-title"
+        tabIndex={-1}
+        ref={dialogRef}
+        onClick={e => e.stopPropagation()}
+        data-testid="settings-panel"
+      >
         {/* Header */}
         <div className="settings-header">
           <div className="settings-header-top">
-            <h2>{t('settings.title')}</h2>
+            <h2 id="settings-dialog-title">{t('settings.title')}</h2>
             <div className="settings-header-actions">
               {/* ── Language selector ────────────────────────────── */}
               <div className="settings-lang-selector">
@@ -689,6 +744,17 @@ export default function SettingsPanel({ isOpen, onClose }) {
                 </div>
                 <div className="settings-field-row" style={{ marginTop: 12 }}>
                   <div className="settings-field-col">
+                    <label htmlFor="context-compaction">{t('agent.contextCompaction')}</label>
+                    <select id="context-compaction" className="settings-input"
+                      value={other.agent?.context_compaction || 'balanced'}
+                      onChange={e => setOther('agent', 'context_compaction', e.target.value)}>
+                      <option value="balanced">{t('agent.compactionBalanced')}</option>
+                      <option value="conservative">{t('agent.compactionConservative')}</option>
+                      <option value="compact">{t('agent.compactionCompact')}</option>
+                      <option value="off">{t('agent.compactionOff')}</option>
+                    </select>
+                  </div>
+                  <div className="settings-field">
                     <label>{t('agent.maxToolConcurrency')}</label>
                     <input className="settings-input" type="number"
                       value={other.agent?.max_tool_concurrency || ''}
