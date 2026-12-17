@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react'
 import { X, Plus, Trash2, Save, RefreshCw, Shield, Globe, LogOut, ExternalLink, Wrench, ChevronDown, ChevronRight, Search } from 'lucide-react'
 import { getSettings, updateSettings, getProviders, getToolStoreStatus, refreshToolStore, getMemories, deleteMemory, discoverProviderModels } from '../services/api'
 import { isAuthRequired, isAuthenticated, logout as authLogout, clearToken } from '../utils/auth.js'
-import { encodeStoredApiKey, isUnlimitedMaxIterations, validateMaxIterations, validateSettingsIntRanges, MAX_ITERATIONS_UNLIMITED } from '../utils/settingsValidation.js'
+import { encodeStoredApiKey, isUnlimitedMaxIterations, validateMaxIterations, validateSettingsIntRanges, validateCustomProviderBaseUrl, MAX_ITERATIONS_UNLIMITED } from '../utils/settingsValidation.js'
 import useLanguage from '../hooks/useLanguage'
 import { LANG_LABELS } from '../i18n/translations'
 import '../styles/settings.css'
@@ -277,17 +277,19 @@ export default function SettingsPanel({ isOpen, onClose }) {
   // HTML min/max on number inputs are not checked by this button (no form
   // submit), so advertised ranges are validated here before PUT.
   const handleSave = async () => {
-    const rangeErr =
+    const validationError =
       validateMaxIterations(settings?.other?.agent?.max_iterations) ||
-      validateSettingsIntRanges(settings)
-    if (rangeErr) {
-      setMessage({ type: 'error', text: t(rangeErr) })
+      validateSettingsIntRanges(settings) ||
+      custom.map(c => validateCustomProviderBaseUrl(c.base_url)).find(Boolean)
+    if (validationError) {
+      setMessage({ type: 'error', text: t(validationError) })
       return
     }
     setSaving(true); setMessage(null)
     try {
-      // Prune empty custom providers
-      const cp = (settings.custom_providers || []).filter(c => c.name?.trim() || c.base_url?.trim())
+      const cp = custom
+        .map(c => ({ ...c, base_url: c.base_url?.trim() }))
+        .filter(c => c.name?.trim() || c.base_url)
       for (const c of cp) {
         const encoded = encodeStoredApiKey(c.api_key, c._key_configured)
         if (encoded === undefined) c.api_key = ''

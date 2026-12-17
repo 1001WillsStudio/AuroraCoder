@@ -45,6 +45,17 @@ export function validateMaxIterations(value) {
   return null
 }
 
+/** A blank field is allowed for a provider that is still being set up. */
+export function validateCustomProviderBaseUrl(value) {
+  const url = String(value ?? '').trim()
+  if (!url) return null
+  try {
+    // URL alone also accepts shorthand such as "http:example.com".
+    if (/^https?:\/\/[^/\\\s]/i.test(url) && new URL(url).hostname) return null
+  } catch { /* invalid host or port */ }
+  return 'msg.baseUrlHttp'
+}
+
 /**
  * Other Settings number fields with the same Save-button gap as max iterations.
  * Empty / omitted is valid — the server default is used.

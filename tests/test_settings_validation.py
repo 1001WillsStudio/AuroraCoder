@@ -17,6 +17,7 @@ tokens (256–32768).
 """
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -229,3 +230,22 @@ def test_numeric_range_messages_are_translated():
     assert "must be between 1000 and 100000" in src
     assert "msg.webSecondaryMaxTokensRange" in src
     assert "must be between 256 and 32768" in src
+
+
+def test_custom_provider_base_url_before_save():
+    panel = _PANEL.read_text(encoding="utf-8")
+    save = panel[panel.index("const handleSave = async () =>"):panel.index("const builtIn = providers.filter")]
+    assert save.index("validateCustomProviderBaseUrl") < save.index("updateSettings")
+    translations = (_ROOT / "frontend/src/i18n/translations.js").read_text(encoding="utf-8")
+    assert translations.count("'msg.baseUrlHttp'") == 2
+    script = """
+        import assert from 'node:assert/strict'
+        import { validateCustomProviderBaseUrl as validate } from './frontend/src/utils/settingsValidation.js'
+        for (const url of [null, '', '  ', 'http://127.0.0.1:8080/v1', 'https://example.com/v1']) {
+            assert.equal(validate(url), null, url)
+        }
+        for (const url of ['not-a-valid-url', 'ftp://example.com', 'https://', 'http:example.com', 'http://a:99999']) {
+            assert.equal(validate(url), 'msg.baseUrlHttp', url)
+        }
+    """
+    subprocess.run(["node", "--input-type=module", "-e", script], cwd=_ROOT, check=True)

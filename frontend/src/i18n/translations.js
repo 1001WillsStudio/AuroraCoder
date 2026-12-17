@@ -176,6 +176,7 @@ const LANG = {
 
     // ── Messages ──────────────────────────────────────────────────
     'msg.validationError': 'Fix validation errors before saving',
+    'msg.baseUrlHttp': 'Enter an http:// or https:// URL with a host for the custom provider.',
     'msg.maxIterationsRange': 'Max Iterations Per Turn must be between 5 and 200',
     'msg.maxToolConcurrencyRange': 'Max Tool Concurrency must be between 1 and 20',
     'msg.terminalMaxOutputRange': 'Terminal Max Output must be between 1000 and 100000',
@@ -533,6 +534,7 @@ const LANG = {
 
     // ── Messages ──────────────────────────────────────────────────
     'msg.validationError': '请先修正验证错误再保存',
+    'msg.baseUrlHttp': '自定义服务商的基础 URL 必须以 http:// 或 https:// 开头，并包含主机名。',
     'msg.maxIterationsRange': '每轮最大迭代次数必须在 5 到 200 之间',
     'msg.maxToolConcurrencyRange': '最大工具并发数必须在 1 到 20 之间',
     'msg.terminalMaxOutputRange': '终端最大输出必须在 1000 到 100000 之间',
