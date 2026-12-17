@@ -10,20 +10,25 @@ import json
 import uuid
 import asyncio
 import logging
+import secrets
 import threading
 from datetime import datetime
 from typing import Optional, Dict, Any, AsyncGenerator, List
 from contextlib import asynccontextmanager
+from copy import deepcopy
+from dataclasses import dataclass, field
 from concurrent.futures import ThreadPoolExecutor
 
 
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import StreamingResponse, JSONResponse
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import StreamingResponse, JSONResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from ..main_flow import generate_chat_responses_stream_native
+from ..backend_access import backend_access_allowed
 from ..code_sandbox import shell, get_workspace, WORKSPACE
+from ..code_sandbox.terminal_sessions import stop_terminal_sessions
 from ..core_tools.subagent import cancel_active_subagents
 from ..config import DEFAULT_PROVIDER
 from ..providers import provider_manager
@@ -51,6 +56,8 @@ class ChatMessage(BaseModel):
 
 class ChatRequest(BaseModel):
     message: Optional[str] = Field(None)
+    message_source: Optional[str] = Field(None)
+    message_receipt: Optional[str] = Field(None)
     conversation_id: Optional[str] = Field(None)
     messages: Optional[list] = Field(None)
     provider: Optional[str] = Field(None)
@@ -61,35 +68,54 @@ class ChatRequest(BaseModel):
     # Injected by the gateway before proxying — gives the agent a
     # pre-built workspace tree so it doesn't waste turns exploring.
     workspace_tree: Optional[str] = Field(None)
+    task_state: Optional[dict] = Field(None)
+    task_token: Optional[str] = Field(None)
+    accept_turn_inputs: bool = Field(False)
+    require_goal_start: bool = Field(False)
+    compact_delta_history: bool = Field(False)
+    stream_stop_token: str | None = None
 
 
 # ============================================================================
 # Active stream tracking (for cancelling on new-send)
 # ============================================================================
 
-active_streams: Dict[str, threading.Event] = {}
+@dataclass
+class ChatStream:
+    """One backend stream and its per-turn cancellation credential."""
+
+    stop_token: str | None
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+
+
+active_streams: Dict[str, ChatStream] = {}
 active_streams_lock = threading.Lock()
 
 
-def cancel_active_stream(conversation_id: str) -> bool:
+def cancel_active_stream(conversation_id: str, *, stop_token: str | None = None) -> bool:
     with active_streams_lock:
-        if conversation_id in active_streams:
-            active_streams[conversation_id].set()
-            del active_streams[conversation_id]
-            return True
-    return False
+        stream = active_streams.get(conversation_id)
+        if stream is None:
+            return False
+        if stop_token is not None and not secrets.compare_digest(
+            (stream.stop_token or "").encode(), stop_token.encode(),
+        ):
+            return False
+        stream.cancel_event.set()
+        return True
 
 
-def register_stream(conversation_id: str, cancel_event: threading.Event):
+def register_stream(conversation_id: str, stream: ChatStream):
     with active_streams_lock:
-        if conversation_id in active_streams:
-            active_streams[conversation_id].set()
-        active_streams[conversation_id] = cancel_event
+        previous = active_streams.get(conversation_id)
+        if previous is not None:
+            previous.cancel_event.set()
+        active_streams[conversation_id] = stream
 
 
-def unregister_stream(conversation_id: str, cancel_event: threading.Event):
+def unregister_stream(conversation_id: str, stream: ChatStream):
     with active_streams_lock:
-        if active_streams.get(conversation_id) is cancel_event:
+        if active_streams.get(conversation_id) is stream:
             del active_streams[conversation_id]
 
 
@@ -126,7 +152,10 @@ def convert_messages_for_frontend(messages: list) -> list:
             i += 1
             continue
         elif role == "user":
-            frontend_messages.append({"role": "user", "content": msg.get("content", "")})
+            visible = {"role": "user", "content": msg.get("content", "")}
+            if "source" in msg:
+                visible["source"] = msg["source"]
+            frontend_messages.append(visible)
             i += 1
         elif role == "assistant":
             activities = []
@@ -176,12 +205,18 @@ async def stream_chat_response(
     messages: list, conversation_id: str, request: Request,
     max_iterations: int, provider: Optional[str] = None,
     model: Optional[str] = None,
-    tools_override: Optional[list] = None, restart_shell: bool = False,
+    tools_override: Optional[list] = None,
     workspace_tree: str = "",
+    task_state: Optional[dict] = None,
+    task_token: Optional[str] = None,
+    accept_turn_inputs: bool = False,
+    require_goal_start: bool = False,
+    compact_delta_history: bool = False,
+    stream_stop_token: str | None = None,
 ) -> AsyncGenerator[str, None]:
-    cancel_event = threading.Event()
-    cancel_active_stream(conversation_id)
-    register_stream(conversation_id, cancel_event)
+    stream = ChatStream(stream_stop_token)
+    cancel_event = stream.cancel_event
+    register_stream(conversation_id, stream)
 
     seq = 0
 
@@ -192,24 +227,32 @@ async def stream_chat_response(
         def run_generator():
             nonlocal seq
             try:
-                if restart_shell:
-                    try:
-                        shell.restart()
-                    except Exception as e:
-                        logger.warning(f"Failed to restart shell: {e}")
-
                 current_messages = messages
                 status = "running"
                 current_provider = provider
+                snapshot_prefix = None
+                snapshot_seq = None
 
+                task_options = {}
+                if task_token:
+                    from src.task_checklist import AgentTaskTools
+
+                    task_options["task_tools"] = AgentTaskTools(
+                        conversation_id, task_token, task_state, accept_turn_inputs=accept_turn_inputs,
+                        require_goal_start=require_goal_start,
+                    )
                 for response in generate_chat_responses_stream_native(
                     messages=messages, max_iterations=max_iterations,
                     provider_id=provider, tools_override=tools_override,
                     model=model,
                     conversation_id=conversation_id,
                     workspace_tree=workspace_tree,
+                    stop_requested=cancel_event.is_set,
+                    **task_options,
                 ):
                     if cancel_event.is_set():
+                        if response["status"] == "interrupted":
+                            current_messages = response["messages"]
                         break
                     seq += 1
                     current_messages = response["messages"]
@@ -219,54 +262,52 @@ async def stream_chat_response(
                     llm_delta = response.get("llm_delta")
                     frontend_messages = convert_messages_for_frontend(current_messages)
 
-                    # Always send full state to the gateway (internal, cheap).
-                    # The gateway caches frontend_messages + raw_messages for
-                    # persistence, and strips down to delta-only when forwarding
-                    # to the frontend.
                     common = {
                         "seq": seq,
                         "messages": frontend_messages,
-                        "raw_messages": current_messages,
                         "status": status,
                         "conversation_id": conversation_id,
                         "provider": current_provider,
                     }
+                    prefix = current_messages[:-1]
+                    if (compact_delta_history and llm_delta is not None and current_messages
+                            and prefix == snapshot_prefix and status == "running"):
+                        common["raw_delta"] = {
+                            "snapshot_seq": snapshot_seq,
+                            "message": deepcopy(current_messages[-1]),
+                        }
+                    else:
+                        common["raw_messages"] = current_messages
+                        snapshot_prefix = prefix
+                        snapshot_seq = seq
 
+                    if status == "error":
+                        common["message"] = response["error"]
+                        common["type"] = "ModelStreamError"
+                        loop.call_soon_threadsafe(queue.put_nowait, ("error", common))
+                        return
                     if llm_delta is not None:
                         common["delta"] = llm_delta
                         loop.call_soon_threadsafe(queue.put_nowait, ("delta", common))
                     else:
                         loop.call_soon_threadsafe(queue.put_nowait, ("messages", common))
 
-                if not cancel_event.is_set():
-                    final_messages = convert_messages_for_frontend(current_messages)
-                    # ── Final full snapshot for safety before done ──
-                    seq += 1
-                    loop.call_soon_threadsafe(
-                        queue.put_nowait,
-                        ("messages", {
-                            "seq": seq,
-                            "messages": final_messages,
-                            "raw_messages": current_messages,
-                            "status": status,
-                            "conversation_id": conversation_id,
-                            "provider": current_provider,
-                        })
-                    )
-                    loop.call_soon_threadsafe(
-                        queue.put_nowait,
-                        ("done", {
-                            "seq": seq + 1,
-                            "conversation_id": conversation_id,
-                            "status": status,
-                            "messages": final_messages,
-                            "raw_messages": current_messages,
-                            "provider": current_provider,
-                        })
-                    )
-                # If cancelled, subagent cleanup is handled in the finally
-                # block below (stream_chat_response level) so it always runs
-                # even when the generator thread is stuck inside run_subagent().
+                if cancel_event.is_set():
+                    if stream_stop_token is None:
+                        return
+                    status = "interrupted"
+                    current_messages = deepcopy(current_messages)
+                # Both terminal events carry a full snapshot, including after Stop.
+                final = {
+                    "seq": seq + 1,
+                    "messages": convert_messages_for_frontend(current_messages),
+                    "raw_messages": current_messages,
+                    "status": status,
+                    "conversation_id": conversation_id,
+                    "provider": current_provider,
+                }
+                loop.call_soon_threadsafe(queue.put_nowait, ("messages", final))
+                loop.call_soon_threadsafe(queue.put_nowait, ("done", {**final, "seq": seq + 2}))
             except Exception as e:
                 if not cancel_event.is_set():
                     logger.exception("Error in generator thread")
@@ -297,7 +338,7 @@ async def stream_chat_response(
     finally:
         was_cancelled = cancel_event.is_set()
         cancel_event.set()
-        unregister_stream(conversation_id, cancel_event)
+        unregister_stream(conversation_id, stream)
         # Cancel any active subagents that were spawned by this conversation.
         # This runs at the asyncio level (not the generator thread), so it
         # always executes — even when the generator is stuck inside
@@ -323,6 +364,7 @@ async def lifespan(app: FastAPI):
         logger.error(f"Failed to initialize sandbox: {e}")
     yield
     logger.info("Shutting down...")
+    stop_terminal_sessions()
     shell.stop()
     executor.shutdown(wait=False)
 
@@ -345,7 +387,12 @@ async def health_check():
         "shell_alive": shell.is_alive,
     }
 
-@app.post("/api/reload")
+def require_backend_access(request: Request) -> None:
+    if not backend_access_allowed(request.headers):
+        raise HTTPException(status_code=401, detail="Backend authentication required")
+
+
+@app.post("/api/reload", dependencies=[Depends(require_backend_access)])
 async def reload_providers():
     """Called by the gateway after settings change.  Re-reads settings.json
     from disk and rebuilds the in-memory client cache."""
@@ -353,27 +400,53 @@ async def reload_providers():
     return {"ok": True}
 
 
-@app.post("/api/chat")
+class ChatStopRequest(BaseModel):
+    stop_token: str = Field(min_length=1)
+
+
+@app.post(
+    "/internal/chat/{conversation_id}/stop",
+    dependencies=[Depends(require_backend_access)],
+    status_code=204,
+)
+async def stop_chat(conversation_id: str, stop: ChatStopRequest):
+    if not cancel_active_stream(conversation_id, stop_token=stop.stop_token):
+        raise HTTPException(status_code=404, detail="Chat stream not found")
+    return Response(status_code=204)
+
+
+@app.post("/api/chat", dependencies=[Depends(require_backend_access)])
 async def chat(chat_request: ChatRequest, request: Request):
     conversation_id = chat_request.conversation_id or str(uuid.uuid4())
-    is_new = not chat_request.conversation_id
-    if is_new:
-        pass  # File tracking is now handled by gateway/_track_file_changes (SSE scanning)
 
     messages = (chat_request.messages or []).copy()
     if chat_request.message:
-        messages.append({"role": "user", "content": chat_request.message})
+        message = {"role": "user", "content": chat_request.message}
+        if chat_request.message_source:
+            message["source"] = chat_request.message_source
+        if chat_request.message_receipt:
+            message["turn_input_receipt"] = chat_request.message_receipt
+        messages.append(message)
 
     provider = chat_request.provider_id or chat_request.provider or DEFAULT_PROVIDER
     tools_override = get_filtered_tools(chat_request.tools) if chat_request.tools else None
     max_iterations = chat_request.max_iterations or 30
 
     workspace_tree = chat_request.workspace_tree or ""
+    task_options = {}
+    if chat_request.task_token:
+        task_options = {
+            "task_state": chat_request.task_state, "task_token": chat_request.task_token,
+            "accept_turn_inputs": chat_request.accept_turn_inputs,
+            "require_goal_start": chat_request.require_goal_start,
+        }
     return StreamingResponse(
         stream_chat_response(messages, conversation_id, request, provider=provider,
                              model=chat_request.model, max_iterations=max_iterations,
                              tools_override=tools_override,
-                             restart_shell=is_new, workspace_tree=workspace_tree,),
+                             workspace_tree=workspace_tree,
+                             compact_delta_history=chat_request.compact_delta_history,
+                             stream_stop_token=chat_request.stream_stop_token, **task_options),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache", "Connection": "keep-alive",

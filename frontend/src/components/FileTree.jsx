@@ -2,9 +2,16 @@ import React, { useState, useEffect, useCallback, useRef } from 'react'
 import {
   Folder, FolderOpen, File, ChevronRight, ChevronDown,
   RefreshCw, FileCode, FileText, Image, Database, Settings,
-  FileJson, Braces, Download, Trash2, FolderArchive
+  FileJson, Braces, Download, Trash2, FolderArchive, AtSign
 } from 'lucide-react'
 import useLanguage from '../hooks/useLanguage'
+import {
+  deleteWorkspacePath,
+  downloadWorkspaceFile,
+  exportWorkspaceFolder,
+  getFileTree,
+} from '../services/api'
+import { expandedEmptyFolderPaths, setFolderChildren } from '../utils/fileTree'
 
 // ── File-type icon ──────────────────────────────────────────────────────────
 const getFileIcon = (extension) => {
@@ -57,10 +64,10 @@ const getFileIcon = (extension) => {
 function TreeNode({ node, level, onFileClick, expandedFolders, toggleFolder, onContextMenu }) {
   const isFolder = node.type === 'folder'
   const isExpanded = isFolder && expandedFolders.has(node.path)
-  const hasChildren = isFolder && Array.isArray(node.children) && node.children.length > 0
+  const hasChildren = isFolder
 
   const handleClick = () => {
-    if (isFolder) toggleFolder(node.path)
+    if (isFolder) toggleFolder(node)
     else onFileClick?.(node.path)
   }
 
@@ -92,9 +99,9 @@ function TreeNode({ node, level, onFileClick, expandedFolders, toggleFolder, onC
         <span className="tree-name">{node.name}</span>
       </div>
 
-      {isExpanded && hasChildren && (
+      {isExpanded && (
         <div className="tree-children">
-          {node.children.map((child) => (
+          {(node.children || []).map((child) => (
             <TreeNode
               key={child.path}
               node={child}
@@ -112,7 +119,7 @@ function TreeNode({ node, level, onFileClick, expandedFolders, toggleFolder, onC
 }
 
 // ── Right-click context menu ────────────────────────────────────────────────
-function ContextMenu({ x, y, node, onClose, onDelete, onDownload, onExport, t }) {
+function ContextMenu({ x, y, node, onClose, onDelete, onDownload, onExport, onAddToChat, t }) {
   const menuRef = useRef(null)
   const isFolder = node.type === 'folder'
 
@@ -138,6 +145,12 @@ function ContextMenu({ x, y, node, onClose, onDelete, onDownload, onExport, t })
 
   return (
     <div ref={menuRef} className="tree-context-menu" style={{ left: x, top: y }}>
+      {!isFolder && onAddToChat && (
+        <button className="context-menu-item" onClick={() => { onAddToChat(node); onClose() }} data-testid="file-tree-add-to-chat">
+          <AtSign size={14} />
+          <span>{t('fileTree.addToChat')}</span>
+        </button>
+      )}
       {isFolder ? (
         <button className="context-menu-item" onClick={() => { onExport(node); onClose() }}>
           <FolderArchive size={14} />
@@ -158,11 +171,11 @@ function ContextMenu({ x, y, node, onClose, onDelete, onDownload, onExport, t })
 }
 
 // ── Main component ──────────────────────────────────────────────────────────
-// The tree DATA is treated as a constant snapshot of the workspace.  It is only
-// (re)fetched on real change events — initial mount, project upload, delete, and
-// agent file operations.  Expanding / collapsing / selecting is pure local UI
-// state and never hits the network.
-const FileTree = ({ onFileClick, isStreaming, refreshTrigger = 0, onPathDeleted }) => {
+// First listing is the unchanged depth-5 snapshot. Clicking a folder that
+// has no children listed fetches one level of that folder. Closing it
+// drops those children. Refresh / end-of-stream refetch the snapshot, then
+// re-open any folder that is still expanded (one level at a time).
+const FileTree = ({ onFileClick, isStreaming, refreshTrigger = 0, onPathDeleted, onAddToChat }) => {
   const { t } = useLanguage()
   const [tree, setTree] = useState([])
   const [, setRootPath] = useState(null)
@@ -175,24 +188,69 @@ const FileTree = ({ onFileClick, isStreaming, refreshTrigger = 0, onPathDeleted 
   // Last structure we rendered — skip setState when a refetch is identical so
   // an in-progress expansion never flickers or collapses.
   const lastTreeJsonRef = useRef('')
+  const expandedRef = useRef(expandedFolders)
+  const onDemandRef = useRef(new Set())
+  expandedRef.current = expandedFolders
+
+  const loadOneLevel = useCallback(async (path) => {
+    const data = await getFileTree({ path, maxDepth: 1 })
+    if (data.error) return null
+    return data.tree || []
+  }, [])
+
+  const fetchOneLevel = useCallback(async (path) => {
+    try {
+      const children = await loadOneLevel(path)
+      if (children == null) return
+      if (!expandedRef.current.has(path)) return
+      onDemandRef.current.add(path)
+      setTree((prev) => {
+        const next = setFolderChildren(prev, path, children)
+        lastTreeJsonRef.current = JSON.stringify(next)
+        return next
+      })
+    } catch (err) {
+      console.error('File tree one-level error:', err)
+    }
+  }, [loadOneLevel])
+
+  const restoreExpanded = useCallback(async (snapshot) => {
+    let tree = snapshot
+    const loaded = new Set()
+    for (;;) {
+      const pending = expandedEmptyFolderPaths(tree, expandedRef.current)
+        .filter((path) => !loaded.has(path))
+      if (!pending.length) break
+      const path = pending[0]
+      loaded.add(path)
+      let children
+      try {
+        children = await loadOneLevel(path)
+      } catch (err) {
+        console.error('File tree restore error:', err)
+        break
+      }
+      if (children == null || !expandedRef.current.has(path)) continue
+      tree = setFolderChildren(tree, path, children)
+      onDemandRef.current.add(path)
+    }
+    return tree
+  }, [loadOneLevel])
 
   const fetchTree = useCallback(async () => {
     setLoading(true)
     setError(null)
     try {
-      const response = await fetch('/api/files/tree?max_depth=5')
-      const data = await response.json()
+      const data = await getFileTree({ maxDepth: 5 })
       if (data.error) {
         setError(data.error)
         setTree([])
         lastTreeJsonRef.current = ''
       } else {
-        const nextTree = data.tree || []
-        const nextJson = JSON.stringify(nextTree)
-        if (nextJson !== lastTreeJsonRef.current) {
-          lastTreeJsonRef.current = nextJson
-          setTree(nextTree)
-        }
+        onDemandRef.current = new Set()
+        const restored = await restoreExpanded(data.tree || [])
+        lastTreeJsonRef.current = JSON.stringify(restored)
+        setTree(restored)
         setRootPath(data.root)
       }
     } catch (err) {
@@ -201,7 +259,7 @@ const FileTree = ({ onFileClick, isStreaming, refreshTrigger = 0, onPathDeleted 
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [restoreExpanded])
 
   // Initial load.
   useEffect(() => { fetchTree() }, [fetchTree])
@@ -234,36 +292,49 @@ const FileTree = ({ onFileClick, isStreaming, refreshTrigger = 0, onPathDeleted 
     }
   }, [isStreaming, fetchTree])
 
-  // ── Pure-local interactions (no network) ──────────────────────────────────
-  const toggleFolder = useCallback((path) => {
+  const toggleFolder = useCallback((node) => {
+    const path = node.path
+    const closing = expandedRef.current.has(path)
     setExpandedFolders((prev) => {
       const next = new Set(prev)
-      if (next.has(path)) next.delete(path)
+      if (closing) next.delete(path)
       else next.add(path)
       return next
     })
-  }, [])
+    if (closing && onDemandRef.current.has(path)) {
+      for (const p of [...onDemandRef.current]) {
+        if (p === path || p.startsWith(`${path}/`)) onDemandRef.current.delete(p)
+      }
+      setTree((prev) => {
+        const next = setFolderChildren(prev, path, [])
+        lastTreeJsonRef.current = JSON.stringify(next)
+        return next
+      })
+    } else if (!closing && !(node.children && node.children.length)) {
+      fetchOneLevel(path)
+    }
+  }, [fetchOneLevel])
 
   const handleContextMenu = useCallback((e, node) => {
     setContextMenu({ x: e.clientX, y: e.clientY, node })
   }, [])
 
-  const handleDownload = useCallback((node) => {
-    const a = document.createElement('a')
-    a.href = `/api/files/download?file_path=${encodeURIComponent(node.path)}`
-    a.download = node.name
-    document.body.appendChild(a)
-    a.click()
-    a.remove()
+  const handleDownload = useCallback(async (node) => {
+    try {
+      await downloadWorkspaceFile(node.path, node.name)
+    } catch (err) {
+      console.error('Download failed:', err)
+      alert(err.message || 'Download failed')
+    }
   }, [])
 
-  const handleExport = useCallback((node) => {
-    const a = document.createElement('a')
-    a.href = `/api/files/export?folder_path=${encodeURIComponent(node.path)}`
-    a.download = `${node.name}.zip`
-    document.body.appendChild(a)
-    a.click()
-    a.remove()
+  const handleExport = useCallback(async (node) => {
+    try {
+      await exportWorkspaceFolder(node.path, `${node.name}.zip`)
+    } catch (err) {
+      console.error('Export failed:', err)
+      alert(err.message || 'Export failed')
+    }
   }, [])
 
   const handleDeleteRequest = useCallback((node) => setConfirmDelete(node), [])
@@ -271,21 +342,14 @@ const FileTree = ({ onFileClick, isStreaming, refreshTrigger = 0, onPathDeleted 
   const handleDeleteConfirm = useCallback(async () => {
     if (!confirmDelete) return
     try {
-      const res = await fetch('/api/files/delete', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ path: confirmDelete.path }),
-      })
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}))
-        alert(err.detail || 'Failed to delete')
-      } else {
-        onPathDeleted?.(confirmDelete.path)
-      }
-      await fetchTree()
+      await deleteWorkspacePath(confirmDelete.path)
+      onPathDeleted?.(confirmDelete.path)
     } catch (err) {
       console.error('Delete failed:', err)
-      alert('Delete failed: ' + err.message)
+      alert(err.message || 'Failed to delete')
+    }
+    try {
+      await fetchTree()
     } finally {
       setConfirmDelete(null)
     }
@@ -348,6 +412,7 @@ const FileTree = ({ onFileClick, isStreaming, refreshTrigger = 0, onPathDeleted 
           onDelete={handleDeleteRequest}
           onDownload={handleDownload}
           onExport={handleExport}
+          onAddToChat={onAddToChat}
           t={t}
         />
       )}

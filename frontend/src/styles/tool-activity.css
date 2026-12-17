@@ -25,6 +25,19 @@
   opacity: 0.85;
 }
 
+.tool-activity-item.failed {
+  opacity: 0.9;
+  border-color: rgba(239, 68, 68, 0.35);
+}
+
+.tool-activity-item.failed .tool-activity-header {
+  background: rgba(239, 68, 68, 0.05);
+}
+
+.status-failed {
+  color: var(--error);
+}
+
 .tool-activity-header {
   display: flex;
   align-items: center;
@@ -434,4 +447,27 @@
   font-style: italic;
   border-top: 1px solid var(--border-subtle);
   padding-top: 8px;
+}
+.tool-history-sources {
+  margin: 0 0 8px;
+  padding-left: 20px;
+  overflow-wrap: anywhere;
+}
+
+.tool-history-excerpts {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.tool-history-excerpts li {
+  padding: 5px 0;
+}
+
+.tool-history-excerpts blockquote {
+  margin: 4px 0 0;
+  padding-left: 10px;
+  border-left: 2px solid var(--border-default);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }

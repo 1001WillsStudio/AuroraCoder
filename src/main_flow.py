@@ -8,10 +8,20 @@ management is delegated to code_tools/code_interpreter_panel.py.
 
 import time
 import datetime
+import json
 from pathlib import Path
 import logging
-from typing import Dict, List, Generator, Optional
+from typing import Callable, Dict, List, Generator, Optional
 
+from httpx import TransportError
+from openai import APIConnectionError
+
+try:
+    from httpx2 import TransportError as SDKTransportError
+except ImportError:
+    SDKTransportError = TransportError
+
+from . import opencode_go
 from .tool_definitions import get_tool_definitions
 from .core_tools.tool_store_client import get_toolstore_tools_prompt
 from .config import (
@@ -20,9 +30,12 @@ from .config import (
     MAX_STREAMING_RETRIES,
     SYSTEM_MESSAGE_TEMPLATE, DISPLAY_GUIDE, TERMINAL_ENV_NOTE,
     CONTEXT_WINDOW_TOKENS, CONTEXT_WARN_THRESHOLD,
+    GOAL_CHECKPOINT_THRESHOLD, GOAL_CHECKPOINT_NOTICE,
+    CONTINUATION_TOOL_RESULT,
     _CONTINUATION_NOTICE_MARKER, CONTINUATION_NOTICE,
 )
-from .providers import provider_manager
+from .providers import messages_for_provider, provider_manager
+from .provider_diagnostics import record_provider_failure
 from .core_tools.tool_store_client import prefetch_primary_tools  # noqa: E402 — redefined in function body
 from .code_tools.panel_manager import get_all as get_panels
 from .code_tools.panel_manager import register
@@ -30,15 +43,44 @@ from .code_tools.code_interpreter_panel import CodeInterpreterPanel
 from .code_tools.tool_store_panel import ToolStorePanel
 from .code_tools.memory_panel import MemoryPanel
 from .core_tools import memory_client
+from .task_checklist import AgentTaskTools, START_TASK
+from .provider_context_errors import is_context_limit_error
 
 # ── Register all Living Tool State panels ──────────────────────────
 register(CodeInterpreterPanel())
 register(ToolStorePanel())
 register(MemoryPanel())
+from .tool_evidence import READ_RESULT_SCHEMA, compact_provider_view, has_evidence, load_mode
 from .tool_executor import execute_tool_calls
 from .training_log import record_api_call, load_save_training_flag
 
 _main_logger = logging.getLogger(__name__)
+
+
+class IncompleteModelStream(RuntimeError):
+    """The provider ended a stream before producing a usable response."""
+
+
+_GENERATION_LIMIT_STATUS = {"length": "completion_budget_reached", "model_context_window_exceeded": "context_limit_reached"}
+_MAX_GOAL_START_ATTEMPTS = 3
+
+
+def _validate_tool_calls(tool_calls: list[dict], finish_reason: str | None) -> None:
+    if finish_reason not in {"stop", "tool_calls", "function_call"}:
+        raise IncompleteModelStream("The response ended before the tool calls completed")
+    seen = set()
+    for call in tool_calls:
+        call_id = call["id"]
+        function = call["function"]
+        if not call_id or call_id in seen or not function["name"]:
+            raise IncompleteModelStream("A streamed tool call had a missing or duplicate identifier")
+        seen.add(call_id)
+        try:
+            arguments = json.loads(function["arguments"])
+        except (TypeError, ValueError):
+            raise IncompleteModelStream("A streamed tool call had incomplete arguments") from None
+        if not isinstance(arguments, dict):
+            raise IncompleteModelStream("Streamed tool arguments must be a JSON object")
 
 
 # ---------------------------------------------------------------------------
@@ -98,6 +140,8 @@ def generate_chat_responses_stream_native(
     tools_override: Optional[List[Dict]] = None,
     conversation_id: str | None = None,
     workspace_tree: str = "",
+    stop_requested: Callable[[], bool] | None = None,
+    task_tools: AgentTaskTools | None = None,
 ) -> Generator[dict, None, None]:
     """
     Handles chat interaction using native OpenAI tool calling with thinking/reasoning support.
@@ -112,6 +156,12 @@ def generate_chat_responses_stream_native(
     Yields:
         dict: Contains 'messages' (updated message list), 'status', and 'provider' info
     """
+    def stopped() -> bool:
+        return stop_requested is not None and stop_requested()
+
+    if stopped():
+        return
+
     # Use default provider if not specified
     if provider_id is None:
         provider_id = DEFAULT_PROVIDER
@@ -127,7 +177,14 @@ def generate_chat_responses_stream_native(
         defaults = PROVIDER_DEFAULT_MODELS.get(provider_id, [])
         model_name = defaults[0]["id"] if defaults else "deepseek-chat"
 
+    base_url = config.get("base_url", "")
+    model_name = opencode_go.chat_model(base_url, model_name)
+    extra_headers = opencode_go.chat_headers(base_url, conversation_id)
     extra_body = config.get("extra_body")
+    if opencode_go.supports_reasoning_effort(base_url, model_name):
+        effort = provider_manager.get_model_reasoning_effort(provider_id, model_name)
+        if effort is not None:
+            extra_body = {**(extra_body or {}), "reasoning_effort": effort}
 
     # Context window & max output — use the real per-model limits captured
     # from the provider's /models endpoint (stored in settings.provider_models
@@ -142,8 +199,11 @@ def generate_chat_responses_stream_native(
     prefetch_primary_tools()
 
     # Resolve tool definitions — use override if provided, else defaults
-    tools = tools_override or get_tool_definitions()
+    tools = get_tool_definitions() if tools_override is None else tools_override
     filter_continuation = tools_override is None  # only filter for default tools
+    restricted_tool_names = (
+        None if tools_override is None else {tool["function"]["name"] for tool in tools_override}
+    )
 
     # Add system message if not already present.
     if not messages or messages[0].get("role") != "system":
@@ -192,8 +252,16 @@ def generate_chat_responses_stream_native(
 
     # Read the user's training-data preference *once* — it cannot change mid-request.
     save_training = load_save_training_flag()
+    retrying_empty_reply = False
+    goal_checkpoint_reminded = False
+    compaction_mode = load_mode() if conversation_id and tools_override is None else "off"
 
     while iteration_count < max_iterations:
+        if stopped():
+            return
+        starting_goal = task_tools is not None and tools_override is None and task_tools.needs_goal_start
+        if starting_goal and iteration_count >= _MAX_GOAL_START_ATTEMPTS:
+            break
         iteration_count += 1
         
         # Filter continuation tool out of the default tool set until context
@@ -203,19 +271,48 @@ def generate_chat_responses_stream_native(
             if filter_continuation else tools
         )
         
+        api_messages = messages_for_provider(messages)
+        # Preserve Goal checkpoint and rollover decisions based on provider usage.
+        # Only the outgoing message copy is abbreviated.
+        if not starting_goal and tools_override is None and conversation_id:
+            compact_provider_view(
+                messages, api_messages, compaction_mode, context_window, api_max_tokens, known_window=bool(_ctx),
+            )
+            if has_evidence(messages):
+                tools_for_iteration = [*tools_for_iteration, READ_RESULT_SCHEMA]
+
+        remind_goal_checkpoint = False
+        if task_tools and tools_override is None:
+            task_schemas = task_tools.schemas()
+            tools_for_iteration = task_schemas if starting_goal else [*tools_for_iteration, *task_schemas]
+            system = api_messages[0]
+            task_context = task_tools.prompt()
+            remind_goal_checkpoint = (task_tools.active and not goal_checkpoint_reminded and context_window > 0
+                                       and GOAL_CHECKPOINT_THRESHOLD <= total_tokens / context_window < CONTEXT_WARN_THRESHOLD)
+            if remind_goal_checkpoint:
+                task_context = f"{task_context}\n\n{GOAL_CHECKPOINT_NOTICE}"
+            api_messages = [{**system, "content": f"{system['content']}\n\n{task_context}"}, *api_messages[1:]]
+
+        if retrying_empty_reply:
+            api_messages = [*api_messages, {
+                "role": "system",
+                "content": "The previous response was empty. Reply to the user or call the next appropriate tool.",
+            }]
         api_kwargs = {
             "model": model_name,
-            "messages": messages,
-            "tools": tools_for_iteration,
-            "tool_choice": "auto",
+            "messages": api_messages,
             "max_tokens": api_max_tokens,
             "stream": True,
             "stream_options": {"include_usage": True},
         }
+        if tools_for_iteration:
+            api_kwargs.update(tools=tools_for_iteration, tool_choice="auto")
         
         # Add extra_body if provider requires it (e.g., NVIDIA thinking mode)
         if extra_body:
             api_kwargs["extra_body"] = extra_body
+        if extra_headers:
+            api_kwargs["extra_headers"] = extra_headers
         
         # ── Call the LLM ────────────────────────────────────────────────
         assistant_message = {"role": "assistant", "content": "", "reasoning_content": ""}
@@ -228,30 +325,37 @@ def generate_chat_responses_stream_native(
         try:
             completion_stream = client.chat.completions.create(**api_kwargs)
         except Exception as exc:
-            import json as _j, datetime as _dt
-            _p = (Path(__file__).resolve().parent.parent / "data" / "diagnostics" / "llm_failures.jsonl")
-            _p.parent.mkdir(parents=True, exist_ok=True)
-            with open(_p, "a", encoding="utf-8") as _f:
-                _f.write(_j.dumps({"ts": _dt.datetime.now().isoformat(), "conversation_id": conversation_id, "provider": provider_id, "model": model_name, "error": f"{type(exc).__name__}: {exc}", "status": getattr(exc, "status_code", None), "upstream": getattr(getattr(exc, "response", None), "text", None), "api_kwargs": api_kwargs}, ensure_ascii=False, default=str) + "\n")
+            if task_tools and task_tools.active and is_context_limit_error(exc):
+                _main_logger.info("Provider rejected the current context for task recovery (%s/%s)", provider_id, model_name)
+                yield {"messages": messages, "status": "context_limit_reached", "provider": provider_id}
+                return
+            record_provider_failure(exc, provider_id, model_name, conversation_id, api_kwargs)
             raise
 
-        yield {
-            "messages": messages + [assistant_message],
-            "status": "running",
-            "provider": provider_id,
-        }
-
+        finish_reason = None
         try:
+            if stopped():
+                return
+            yield {
+                "messages": messages + [assistant_message],
+                "status": "running",
+                "provider": provider_id,
+            }
+
             t_first_chunk = time.time()
             t_first_content = None
             for chunk in completion_stream:
+                if stopped():
+                    return
                 if not chunk.choices:
                     # Usage info may come on a chunk with no choices
                     if hasattr(chunk, "usage") and chunk.usage:
                         current_usage = chunk.usage.model_dump()
                     continue
                     
-                delta = chunk.choices[0].delta
+                choice = chunk.choices[0]
+                finish_reason = choice.finish_reason or finish_reason
+                delta = choice.delta
                 # Handle reasoning content
                 if hasattr(delta, "reasoning_content") and delta.reasoning_content:
                     current_reasoning += delta.reasoning_content
@@ -265,6 +369,8 @@ def generate_chat_responses_stream_native(
                 if delta.tool_calls:
                     for tool_call_delta in delta.tool_calls:
                         idx = tool_call_delta.index if tool_call_delta.index is not None else 0
+                        if idx < 0:
+                            raise IncompleteModelStream("A streamed tool call had an invalid index")
                         while len(current_tool_calls) <= idx:
                             current_tool_calls.append({
                                 "id": "",
@@ -313,58 +419,83 @@ def generate_chat_responses_stream_native(
                     "llm_delta": llm_delta,
                 }
 
+            if stopped():
+                return
+            if finish_reason is None and (current_content.strip() or current_reasoning.strip() or current_tool_calls):
+                raise IncompleteModelStream("The model stream ended without a finish reason")
+            goal_limit = _GENERATION_LIMIT_STATUS.get(finish_reason) if task_tools and task_tools.active else None
+            if current_tool_calls and not goal_limit:
+                _validate_tool_calls(current_tool_calls, finish_reason)
+
             # Log timing for this API call
             _log_api_timing(iteration_count, model_name,
                             t_api_start, t_first_chunk, t_first_content)
         
-        except Exception as e:
-            # Retry the *same* iteration — transient stream errors
-            # shouldn't burn an iteration slot.
-            streaming_errors += 1
-            _main_logger.warning("Streaming error (%s/%s): %s", streaming_errors, MAX_STREAMING_RETRIES, e)
+        except (TransportError, SDKTransportError, APIConnectionError, IncompleteModelStream) as exc:
+            if stopped():
+                return
             if streaming_errors >= MAX_STREAMING_RETRIES:
+                error = "Connection lost while reading the model response"
+                if isinstance(exc, IncompleteModelStream):
+                    error = "The model repeatedly returned an incomplete response"
                 yield {
                     "messages": messages,
                     "status": "error",
-                    "error": f"Streaming failed after {MAX_STREAMING_RETRIES} retries: {e}",
-                    "provider": provider_id
+                    "error": f"{error}: {exc}",
+                    "provider": provider_id,
                 }
                 return
+            streaming_errors += 1
+            iteration_count -= 1
+            _main_logger.warning("Retrying interrupted model stream (%s/%s): %s",
+                                 streaming_errors, MAX_STREAMING_RETRIES, exc)
             continue
+        finally:
+            close = getattr(completion_stream, "close", None)
+            if close is not None:
+                try:
+                    close()
+                except Exception:
+                    _main_logger.debug("Could not close the model response stream")
 
         streaming_errors = 0
+        goal_checkpoint_reminded = goal_checkpoint_reminded or remind_goal_checkpoint
+        if goal_limit:
+            # A capped response can contain partial arguments or text. Only
+            # completed messages belong in the successor's saved history.
+            yield {"messages": messages, "status": goal_limit, "provider": provider_id}
+            return
 
         if current_usage:
             total_tokens = current_usage.get("total_tokens", 0)
 
-        record_api_call(messages, assistant_message, enabled=save_training)
+        record_api_call(api_messages, assistant_message, enabled=save_training)
 
-        # ── Process tool calls ──────────────────────────────────────────
-        current_tool_calls = [
-            tc for tc in current_tool_calls 
-            if tc["function"]["name"]
-        ]
-        
-        if current_tool_calls:
-            assistant_message["tool_calls"] = current_tool_calls
-        
-        # If no tool calls, we're done (or retry if also no content)
+        # A single empty completion is retryable. Never spend the agent's
+        # remaining task budget sending the same ineffective request.
         if not current_tool_calls:
-            if not current_content:
-                messages.append({
-                    "role": "system",
-                    "content": """This message only appears when you made this mistake in previous (removed) responses.
-                    You did not provide any tool call or reply last time."""
-                })
+            if starting_goal:
+                continue
+            if not current_content.strip():
+                if retrying_empty_reply or iteration_count >= max_iterations:
+                    raise RuntimeError("The model provider returned no answer or tool call.")
+                retrying_empty_reply = True
                 continue
             else:
                 messages.append(assistant_message)
+                if task_tools and task_tools.take_turn_inputs(messages, finishing=True):
+                    iteration_count = 0
+                    retrying_empty_reply = False
+                    yield {"messages": messages, "status": "running", "provider": provider_id}
+                    continue
                 yield {
                     "messages": messages,
-                    "status": "completed",
+                    "status": "interrupted" if finish_reason == "length" else "completed",
                     "provider": provider_id
                 }
                 return
+
+        retrying_empty_reply = False
 
         # Add tool call requests to messages
         messages.append(assistant_message)
@@ -378,10 +509,25 @@ def generate_chat_responses_stream_native(
         }
 
         # Delegate to the tool execution engine
-        triggered_trackers = execute_tool_calls(current_tool_calls, messages, conversation_id=conversation_id)
+        if stopped():
+            return
+        allowed_tools = {START_TASK} if starting_goal else restricted_tool_names
+        tool_options = {} if allowed_tools is None else {"allowed_tools": allowed_tools}
+        if stop_requested is not None:
+            tool_options["stop_requested"] = stop_requested
+        if task_tools and tools_override is None:
+            tool_options["task_tool_handler"] = task_tools.call
+        triggered_trackers = execute_tool_calls(
+            current_tool_calls, messages, conversation_id=conversation_id, **tool_options,
+        )
+        if stopped():
+            yield {"messages": messages, "status": "interrupted", "provider": provider_id}
+            return
 
-        # Warn once when estimated context nears the model's window.
-        if context_window and current_usage and not _has_continuation_notice_been_shown(messages):
+        # Ordinary chats can call the continuation tool after the warning.
+        # Active Goals hand off at that boundary and receive an earlier reminder.
+        active_goal = task_tools and task_tools.active
+        if not active_goal and context_window and current_usage and not _has_continuation_notice_been_shown(messages):
             if total_tokens / context_window >= CONTEXT_WARN_THRESHOLD:
                 messages.append({
                     "role": "system",
@@ -389,7 +535,13 @@ def generate_chat_responses_stream_native(
                 })
 
         # If continue_as_new_chat was called, end the loop immediately
-        if any(tc["function"]["name"] == "continue_as_new_chat" for tc in current_tool_calls):
+        handoff_ids = {
+            tc["id"] for tc in current_tool_calls if tc["function"]["name"] == "continue_as_new_chat"
+        }
+        if any(
+            msg.get("tool_call_id") in handoff_ids and msg.get("content") == CONTINUATION_TOOL_RESULT
+            for msg in messages[-len(current_tool_calls):]
+        ):
             yield {
                 "messages": messages,
                 "status": "completed",
@@ -403,13 +555,25 @@ def generate_chat_responses_stream_native(
             if idx is not None:
                 panel.refresh(messages, at_index=idx)
 
+        if active_goal and context_window and total_tokens / context_window >= CONTEXT_WARN_THRESHOLD:
+            yield {"messages": messages, "status": "context_limit_reached", "provider": provider_id}
+            return
+
+        if task_tools and task_tools.take_turn_inputs(messages, finishing=iteration_count >= max_iterations):
+            iteration_count = 0
+
         yield {
             "messages": messages,
             "status": "running",
             "provider": provider_id
         }
     
-    # Max iterations reached — yield special status so UI can show Continue button
+    if task_tools and tools_override is None and task_tools.needs_goal_start:
+        yield {"messages": messages, "status": "error", "provider": provider_id,
+               "error": "The model did not save the requested Goal. Retry the original message."}
+        return
+
+    # Max iterations reached — the desktop can offer Continue.
     yield {
         "messages": messages,
         "status": "max_iterations_reached",

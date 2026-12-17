@@ -16,55 +16,30 @@ export default defineConfig({
   server: {
     port: frontendPort,
     proxy: {
-      // Chat, conversations, file-display, workspace → gateway
-      '/api/chat': {
-        target: `http://localhost:${gatewayPort}`,
-        changeOrigin: true,
-        agent: gatewayAgent,
-        configure: (proxy) => {
-          proxy.on('proxyRes', (proxyRes) => {
-            proxyRes.headers['X-Accel-Buffering'] = 'no';
-            proxyRes.headers['Cache-Control'] = 'no-cache';
-          });
-        },
-      },
-      '/api/conversations': {
-        target: `http://localhost:${gatewayPort}`,
-        changeOrigin: true,
-        agent: gatewayAgent,
-        configure: (proxy) => {
-          proxy.on('proxyRes', (proxyRes) => {
-            proxyRes.headers['X-Accel-Buffering'] = 'no';
-            proxyRes.headers['Cache-Control'] = 'no-cache';
-          });
-        },
-      },
-      '/api/files': {
-        target: `http://localhost:${gatewayPort}`,
-        changeOrigin: true,
-        agent: gatewayAgent,
-      },
-      '/api/workspace': {
-        target: `http://localhost:${gatewayPort}`,
-        changeOrigin: true,
-        agent: gatewayAgent,
-      },
-      // Settings, providers → gateway (owns these routes now)
-      '/api/settings': {
-        target: `http://localhost:${gatewayPort}`,
-        changeOrigin: true,
-        agent: gatewayAgent,
-      },
-      '/api/providers': {
-        target: `http://localhost:${gatewayPort}`,
-        changeOrigin: true,
-        agent: gatewayAgent,
-      },
-      // Everything else → backend
-      '/api': {
+      // Only the backend owns these two endpoints. The gateway owns all
+      // other desktop API routes, including auth, Goals and history.
+      '^/api/(health|reload)([?]|$)': {
         target: `http://localhost:${backendPort}`,
         changeOrigin: true,
         agent: backendAgent,
+      },
+      '/health': {
+        target: `http://localhost:${gatewayPort}`,
+        changeOrigin: true,
+        agent: gatewayAgent,
+      },
+      '/api': {
+        target: `http://localhost:${gatewayPort}`,
+        changeOrigin: true,
+        agent: gatewayAgent,
+        configure: (proxy) => {
+          proxy.on('proxyRes', (response) => {
+            if (response.headers['content-type']?.startsWith('text/event-stream')) {
+              response.headers['x-accel-buffering'] = 'no'
+              response.headers['cache-control'] = 'no-cache'
+            }
+          })
+        },
       },
     }
   },

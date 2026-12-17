@@ -10,6 +10,7 @@
   },
   "files": [
     "cli.js",
+    "goal-cli.js",
     "run_native.py",
     "package.json",
     "README.md"

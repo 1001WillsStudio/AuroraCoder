@@ -28,9 +28,10 @@ gateway/         ← Middleware between frontend and backend (the "dirty work")
     settings_store.py         ← Provider & model settings persistence
     provider_registry.py      ← Dynamic provider registration and listing
     workspace.py              ← File diff, tree, upload/delete/export utilities
+    paths.py                  ← Shared workspace path containment (is_relative_to)
 
 frontend/                     ← UI + conversation ownership
-    App.jsx                   ← React SPA, owns conversation state
+    App.jsx                   ← React SPA, owns conversation state; URL /c/{id} restores the open chat
     components/               ← 11 components (ChatInput, ChatMessage, CodePanel,
                                  ConversationHistory, FileTree, LoginScreen,
                                  SettingsPanel, Sidebar, ThinkingIndicator,
@@ -128,17 +129,18 @@ Aurora Coder/
 │   ├── conversation_store.py   ← File-backed store (thread-safe, atomic writes)
 │   ├── settings_store.py       ← Provider/model settings persistence
 │   ├── provider_registry.py    ← Dynamic provider registration
-│   └── workspace.py            ← File diff, tree, upload/delete/export
+│   ├── workspace.py            ← File diff, tree, upload/delete/export
+│   └── paths.py                ← Shared workspace path containment
 ├── frontend/                   ← React + Vite web UI
 │   ├── src/
-│   │   ├── App.jsx             ← Main app (~800 lines, refactored from ~1465)
+│   │   ├── App.jsx             ← Main app; conversation URL /c/{id} for reload/Back
 │   │   ├── main.jsx
 │   │   ├── constants.js
 │   │   ├── components/         ← 11 components
 │   │   ├── hooks/              ← useAutoScroll, useFileTracking, useLanguage,
 │   │   │                          createStreamCallbacks
 │   │   ├── services/api.js     ← SSE streaming client
-│   │   ├── utils/              ← auth, injectToolStop, streamUtils, settingsValidation, uuid
+│   │   ├── utils/              ← auth, injectToolStop, streamUtils, settingsValidation, uuid, conversationUrl
 │   │   ├── i18n/               ← translations.js, LanguageContext
 │   │   └── styles/             ← 12 domain CSS files
 │   ├── server.py               ← Python static file server for production
@@ -463,10 +465,11 @@ generate_chat_responses_stream_native(
 - `api.py` — FastAPI app factory with CORS middleware
 - `routes.py` — All route handlers: chat, continue, conversations, files, settings, health
 - `streaming.py` — SSE stream registration, event queue management, keepalive, cancellation
-- `conversation_store.py` — File-backed store with thread-safe atomic writes and index management
+- `conversation_store.py` — File-backed store with thread-safe atomic writes; delete cascades to subagent children
 - `settings_store.py` — Provider and model settings persistence
 - `provider_registry.py` — Dynamic provider discovery and listing
 - `workspace.py` — File snapshots, diffs, tree building, upload/delete/export
+- `paths.py` — Shared ``resolve_under_workspace`` for HTTP file APIs and attachments
 
 ---
 
@@ -523,14 +526,29 @@ with ``isError`` / ``canRetry`` (and conversation ``status=error``) so
 reopening the chat still shows the failure and a Try Again control.
 Without that bubble the store would keep only the seeded user message
 and reload would look like the turn was never answered. Try Again
-resends the current transcript without a new user message; incomplete
-tool calls are filled in by the existing orphan-tool fixer.
+is its own path (not a flagged ``handleSend``). It resends the current
+transcript without a new user message; incomplete tool calls are filled
+in by the existing orphan-tool fixer. The first send still omits
+``conversation_id`` so the gateway allocates it; the UI then keeps the
+``X-Conversation-ID`` from that response so Try Again can retry in-place
+after a first-turn provider failure.
+
+The desktop UI puts the open conversation in the address bar as `/c/{id}`
+so Reload reopens that chat and Back/Forward move between chats. New Chat
+returns to `/`. The production static server serves the SPA at `/c/{id}`
+(see `frontend/src/utils/conversationUrl.js` and `frontend/server.py`).
+
+Delete lives on the History drawer (and the mobile conversation list).
+``DELETE /api/conversations/{id}`` cancels any live stream for that id and
+its descendants, then removes the records so a parent delete cannot leave
+orphaned subagent transcripts.
 
 Key implementation files:
-- `gateway/conversation_store.py` — file-backed store (thread-safe, atomic writes)
+- `gateway/conversation_store.py` — file-backed store (thread-safe, atomic writes; subtree delete)
 - `gateway/routes.py` — all route handlers proxying to the backend
 - `gateway/streaming.py` — SSE stream lifecycle management
 - `gateway/workspace.py` — file snapshots, diffs, tree building, workspace upload/delete/export
+- `gateway/paths.py` — shared workspace path containment (``is_relative_to``)
 - `src/config.py` — `DATA_DIR` / `TRAINING_DATA_DIR` path resolution
 
 ---
@@ -584,6 +602,7 @@ Frontend dependencies:
 | Understand shell execution | `code_sandbox/sandbox.py` → `PersistentShell.run()` |
 | Understand SSE streaming | `gateway/streaming.py` |
 | Understand conversation persistence | `gateway/conversation_store.py` |
+| Delete a conversation from history | History drawer / current session trash control; `DELETE /api/conversations/{id}` cascades to subagent children |
 
 ---
 
@@ -591,10 +610,12 @@ Frontend dependencies:
 
 Test files in `tests/`:
 - `test_context_fix_propagation.py` — ContextTracker display update tests
+- `test_execute_tool_call.py` — native tool dispatch actually invokes the handler
 - `test_edit_file_edge_cases.py` — Edit file matching edge cases
 - `test_streaming_race.py` — SSE streaming race condition tests
 - `test_mergePanelFiles.mjs` — Frontend panel merging tests
 - `test_fork_conversation_uuid.py` — Fork button UUID helper (insecure-context fallback)
+- `test_delete_conversation.py` — History delete cascades to subagent children; UI confirm wiring
 - `test_mobile_routes.py` — Settings `/m` link serves the other frontend page
 
 ---

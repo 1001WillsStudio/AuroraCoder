@@ -91,6 +91,18 @@ npx aurora-coder
 
 执行 `dev-scripts/another-one.bat`（或 `another-one.bat 5`）就能多开一个独立实例，端口自动递增——同时跑好几个智能体互不干扰。
 
+### 跨会话继续 Goal
+
+在桌面聊天中打开 **目标**，可查找当前工作区保存的 Goal、查看验收项和活动记录，或继续已暂停的 Goal。保存 `?goal=…` 链接可在会话交接后回到同一个 Goal。验收证据的链接可定位到来源会话中的原消息。
+
+在 **全部历史** 中可以搜索已保存的聊天内容。你也可以让智能体查找历史会话，读取指定消息，并将它引为验收证据。Goal 在交接后保留验收项、证据和已接收的指令。命令行可跟踪同一个 Goal 并查询指令回执。[桌面演示](docs/demos/README.md) · [Goal 命令行](npm-package/README.md#manage-goals-from-the-terminal)
+
+在保存的聊天里，点击后续用户消息旁的分叉按钮，可以用该消息之前的历史开启一条新会话。分支有独立的会话 ID，并共用当前工作区文件。
+
+历史搜索优先匹配完整短语。如果单行查询包含多个用空格分隔的关键词且没有完整匹配，桌面会查找同时包含这些词的消息。多行日志仍按原文匹配。智能体可以通过 `read_conversation_page` 分页浏览之前的用户消息和助手答复，再用 `read_conversation` 核对具体内容。检索结果不包含内部推理、子任务记录或原始工具输出。
+
+在设置中可选择**对话上下文压缩**，默认使用均衡模式。压缩只缩短发送给模型的旧工具结果，已保存的原文和分支副本仍可读取。会话终端命令完成后，若输出超过预览范围且日志不超过 2,000,000 字节，完整输出会随会话保存。当前会话用 `read_current_tool_result` 分页读取，跨会话的 Goal 则先用 `list_task_results` 定位，再用 `read_original_tool_result` 读取对应证据。
+
 ---
 
 ## 🧠 核心创新
@@ -423,6 +435,8 @@ AuroraCoder 通过原生 OpenAI 函数调用给了 LLM **13 件兵器**：
 | **OpenCode Go** 💰 | `opencode-go` | ✅ | 128K tokens |
 
 在 `config.py` 里设 `DEFAULT_PROVIDER`，或者直接在前端设置面板里切。
+
+在 OpenCode Go 上使用 GLM‑5.3 或 GLM‑5.3 Flash 时，可以在 `settings.json` 的 `provider_models.opencode` 对应模型条目中加入 `"reasoning_effort": "low"`。可选值为 `low`、`high`、`max`。省略该字段时使用提供商的默认值。 [GLM API 参考](https://docs.z.ai/api-reference/llm/chat-completion#body-reasoning-effort)
 
 ### 关键参数
 

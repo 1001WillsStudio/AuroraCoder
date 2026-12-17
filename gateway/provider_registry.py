@@ -18,6 +18,7 @@ from typing import List
 import httpx
 from openai import OpenAI
 
+from src import opencode_go
 from src.config import MODEL_PROVIDERS, DEFAULT_PROVIDER, PROVIDER_DESCRIPTIONS, PROVIDER_DEFAULT_MODELS
 from gateway.settings_store import (
     clamp_agent_max_iterations,
@@ -78,6 +79,7 @@ def resolve_provider(provider_id: str) -> dict:
     override_model = get_setting_override(provider_id, "model")
     if override_model:
         prov["model"] = override_model
+    prov["base_url"] = opencode_go.chat_base_url(prov.get("base_url", ""))
 
     # ── Derived fields ──
     key = prov.get("api_key", "")
@@ -295,7 +297,7 @@ def get_memory_extraction_config() -> dict:
         "provider_id": provider_id,
         "base_url": r["base_url"],
         "api_key": r["api_key"],
-        "model": model_id,
+        "model": opencode_go.chat_model(r["base_url"], model_id),
     }
 
 

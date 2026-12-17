@@ -23,8 +23,10 @@ export default function Sidebar({
   isStreaming,
   onFileClick,
   onPathDeleted,
+  onAddToChat,
   conversationId,
   onLoadConversation,
+  onDeleteConversation,
   historyRefreshTrigger,
   historyCloseTrigger,
   onDrawerToggle,
@@ -112,6 +114,7 @@ export default function Sidebar({
           isStreaming={isStreaming}
           refreshTrigger={fileTreeRefreshTrigger}
           onPathDeleted={onPathDeleted}
+          onAddToChat={onAddToChat}
         />
       </div>
 
@@ -119,6 +122,7 @@ export default function Sidebar({
         <ConversationHistory
           currentConversationId={conversationId}
           onSelect={onLoadConversation}
+          onDelete={onDeleteConversation}
           refreshTrigger={historyRefreshTrigger}
           closeTrigger={historyCloseTrigger}
           onDrawerToggle={onDrawerToggle}

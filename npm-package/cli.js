@@ -31,6 +31,13 @@ const os = require("os");
 // ---------------------------------------------------------------------------
 
 const args = process.argv.slice(2);
+if (args[0] === "goal") {
+  require("./goal-cli").runGoalCli(args.slice(1)).then(code => { process.exitCode = code; }).catch(error => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
+  return;
+}
 let gatewayPort = 8081;
 let backendPort = 8080;
 let showHelp = false;
