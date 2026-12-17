@@ -34,7 +34,7 @@ def resolve_under_workspace(work_dir: PathLike, path: str) -> Path:
         raise WorkspacePathError("Invalid path")
     try:
         root = Path(work_dir).resolve()
-    except (OSError, TypeError, ValueError) as exc:
+    except (OSError, TypeError, ValueError, RuntimeError) as exc:
         raise WorkspacePathError("Invalid workspace") from exc
 
     candidate = Path(path)
@@ -51,8 +51,11 @@ def resolve_under_workspace(work_dir: PathLike, path: str) -> Path:
 
 
 def workspace_mutation_target(work_dir: PathLike, path: str) -> Path:
-    """Validate the target and keep final-link semantics for replace and unlink."""
+    """Keep the final link for unlink/replace, checking both it and its target."""
+    resolved = resolve_under_workspace(work_dir, path)
     root = Path(work_dir).resolve()
-    if resolve_under_workspace(root, path) == root:
+    candidate = root / path
+    if resolved == root or candidate.name in ("", ".."):
         raise WorkspacePathError("The workspace root cannot be modified by a file operation")
-    return root / path
+    parent = resolve_under_workspace(root, str(candidate.parent))
+    return parent / candidate.name

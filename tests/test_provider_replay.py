@@ -129,3 +129,52 @@ def test_followup_reaches_the_next_model_request_in_the_same_loop(monkeypatch, f
         assert sent[1][-2]["content"] == "First answer finished."
     assert snapshots[-1]["status"] == "completed"
     assert snapshots[-1]["messages"][-1]["content"] == "Used the new direction."
+
+
+@pytest.mark.parametrize("active_goal", [False, True])
+def test_goal_gets_one_checkpoint_reminder_before_the_context_cutoff(monkeypatch, active_goal):
+    sent = []
+    executed = []
+    reads = (2600, 2900, 3400)
+
+    def create(**kwargs):
+        index = len(sent)
+        sent.append(kwargs["messages"])
+        if index == len(reads):
+            delta = SimpleNamespace(content="Finished the ordinary chat.", tool_calls=None)
+            return iter((SimpleNamespace(choices=[SimpleNamespace(delta=delta, finish_reason="stop")], usage=None),))
+        name = "update_task_checklist" if active_goal and index == 1 else "read_file"
+        call = SimpleNamespace(index=0, id=f"call-{index}", function=SimpleNamespace(name=name, arguments="{}"))
+        answer = SimpleNamespace(delta=SimpleNamespace(content="", tool_calls=[call]), finish_reason="tool_calls")
+        usage = SimpleNamespace(model_dump=lambda: {"total_tokens": reads[index]})
+        return iter((SimpleNamespace(choices=[answer]), SimpleNamespace(choices=[], usage=usage)))
+
+    def execute(batch, messages, **_kwargs):
+        for call in batch:
+            executed.append(call["function"]["name"])
+            messages.append({"role": "tool", "tool_call_id": call["id"], "content": "Observed fixture result."})
+        return {}
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    monkeypatch.setattr(main_flow.provider_manager, "get_client", lambda _: client)
+    monkeypatch.setattr(main_flow.provider_manager, "get_config", lambda _: {"model": "fixture"})
+    monkeypatch.setattr(main_flow.provider_manager, "get_model_limits", lambda *_: (4096, 1024))
+    monkeypatch.setattr(main_flow, "prefetch_primary_tools", lambda: None)
+    monkeypatch.setattr(main_flow, "get_tool_definitions", lambda: [])
+    monkeypatch.setattr(main_flow, "load_save_training_flag", lambda: False)
+    monkeypatch.setattr(main_flow, "execute_tool_calls", execute)
+    state = {"status": "active"} if active_goal else None
+    task = AgentTaskTools("conversation", "lease", state)
+    messages = [{"role": "system", "content": "Instructions"}, {"role": "user", "content": "Check the fixture."}]
+    last = list(main_flow.generate_chat_responses_stream_native(messages, max_iterations=5, task_tools=task))[-1]
+
+    reminder = "The Goal is nearing its context handoff."
+    assert [index for index, wire in enumerate(sent) if reminder in wire[0]["content"]] == ([1] if active_goal else [])
+    assert all(reminder not in message["content"] for message in last["messages"])
+    if active_goal:
+        assert len(sent) == 3 and last["status"] == "context_limit_reached"
+        assert executed == ["read_file", "update_task_checklist", "read_file"]
+        assert all("CONTINUATION TOOL AVAILABLE" not in message["content"] for message in last["messages"])
+    else:
+        assert len(sent) == 4 and last["status"] == "completed"
+        assert any("CONTINUATION TOOL AVAILABLE" in message["content"] for message in sent[-1])

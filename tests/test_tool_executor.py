@@ -27,6 +27,10 @@ def test_partition_empty_input():
     assert partition_tool_calls([]) == []
 
 
+def test_malformed_edit_target_does_not_abort_the_batch():
+    assert _check_same_file_edit_guard(_tc("edit_file", {"file": ["not-a-path"]}), set()) is None
+
+
 def test_partition_all_parallel_safe_collapses_into_one_batch():
     safe = PARALLEL_SAFE_TOOLS
     assert safe, "expected at least one parallel-safe tool"

@@ -7,6 +7,9 @@ from typing import Annotated, Literal
 import httpx
 from pydantic import BaseModel, Field, StringConstraints
 
+from src.goal_result import GOAL_RESULT_REQUESTS, GOAL_RESULT_SCHEMAS
+from src.history_reference import HISTORY_REQUESTS, HISTORY_SCHEMAS, HistoryAnchor
+
 TaskText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=3000)]
 ItemText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
 Note = Annotated[str, StringConstraints(strip_whitespace=True, max_length=3000)]
@@ -47,6 +50,10 @@ class TaskCheckpointUpdate(BaseModel):
     items: list[TaskItem] = Field(
         default_factory=list, max_length=20, description="Checklist entries to add or update."
     )
+    evidence_sources: dict[ItemText, HistoryAnchor] = Field(
+        default_factory=dict, max_length=20,
+        description="For evidence from a prior chat, map the exact item text to its conversation_id, index and anchor from a history read.",
+    )
     checkpoint: Note | None = None
     blocker: Note | None = None
     replace_items: bool = Field(
@@ -68,6 +75,10 @@ class TaskResume(BaseModel):
     provider: str | None = None
     provider_id: str | None = None
     model: str | None = None
+
+    @property
+    def selected_provider(self) -> str | None:
+        return self.provider_id or self.provider
 
 
 class TaskStart(BaseModel):
@@ -97,7 +108,7 @@ START_TASK = "start_task"
 RESUME_TASK = "resume_task"
 CHECKPOINT_TOOL = "update_task_checklist"
 READ_TASK_REQUEST = "read_task_request"
-TASK_TOOL_NAMES = {START_TASK, RESUME_TASK, CHECKPOINT_TOOL, READ_TASK_REQUEST}
+TASK_TOOL_NAMES = {START_TASK, RESUME_TASK, CHECKPOINT_TOOL, READ_TASK_REQUEST, *HISTORY_REQUESTS, *GOAL_RESULT_REQUESTS}
 START_SCHEMA = {
     "type": "function",
     "function": {
@@ -148,18 +159,42 @@ REQUEST_SCHEMA = {
 }
 
 
+def _gateway_error(response: httpx.Response) -> str:
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = None
+    detail = payload.get("detail") if isinstance(payload, dict) else None
+    if isinstance(detail, str) and detail:
+        return detail[:400]
+    if isinstance(detail, list):
+        fields = []
+        for issue in detail[:5]:
+            if not isinstance(issue, dict):
+                continue
+            location, problem = issue.get("loc"), issue.get("type")
+            if isinstance(location, list) and isinstance(problem, str):
+                path = ".".join(str(part)[:70] for part in location[1:6]) or "arguments"
+                fields.append(f"{path} ({problem[:70]})")
+        if fields:
+            return "Check these tool argument fields. " + ", ".join(fields)
+    return f"HTTP {response.status_code}"
+
+
 class AgentTaskTools:
     """Expose the task tools for the current turn and refresh state after each saved call."""
 
-    def __init__(self, conversation_id: str, token: str, state: dict | None, *, accept_turn_inputs: bool = False):
+    def __init__(self, conversation_id: str, token: str, state: dict | None, *, accept_turn_inputs: bool = False,
+                 require_goal_start: bool = False):
         self.conversation_id = conversation_id
         self.token = token
         self.state = state
         self.accept_turn_inputs = accept_turn_inputs
+        self.require_goal_start = require_goal_start and accept_turn_inputs
 
     def take_turn_inputs(self, messages: list[dict], *, finishing: bool = False) -> bool:
         """Insert admitted user input at a completed model/tool exchange."""
-        if not self.accept_turn_inputs:
+        if not self.accept_turn_inputs or self.needs_goal_start:
             return False
         base = os.environ.get("GATEWAY_URL", "http://localhost:8081")
         url = f"{base}/internal/turn-inputs/{self.conversation_id}"
@@ -182,19 +217,33 @@ class AgentTaskTools:
     def active(self) -> bool:
         return self.state is not None and self.state["status"] == "active"
 
+    @property
+    def needs_goal_start(self) -> bool:
+        return self.require_goal_start and not self.active
+
     def schemas(self) -> list[dict]:
-        if self.state is None or self.state.get("can_start_new_task"):
+        if self.needs_goal_start:
             return [START_SCHEMA]
+        tools = list(HISTORY_SCHEMAS) if self.accept_turn_inputs else []
+        if self.state is None or self.state.get("can_start_new_task"):
+            return [START_SCHEMA, *tools]
         if not self.active and self.state["status"] != "paused":
-            return []
-        tools = [CHECKPOINT_SCHEMA if self.active else RESUME_SCHEMA]
+            return tools
+        tools.insert(0, CHECKPOINT_SCHEMA if self.active else RESUME_SCHEMA)
+        if self.accept_turn_inputs and self.active and self.state.get("earlier_terminal_results"):
+            tools.extend(GOAL_RESULT_SCHEMAS)
         if self.state.get("request_length") or self.state.get("latest_steering_length") or self.state.get("steering_count"):
             tools.append(REQUEST_SCHEMA)
         return tools
 
     def prompt(self) -> str:
+        if self.needs_goal_start:
+            return ("Start the explicitly requested Goal now with start_task. Copy the user's labelled acceptance "
+                    "criteria in their original wording and order. Save this Goal before any work or evidence collection.")
         if self.state is None:
             return (
+                "When the user requests an implementation or verification and supplies a labelled acceptance list, "
+                "call start_task with that list before inspecting files or collecting evidence. "
                 "When the user asks you to carry out a long-running task, a task likely to span context "
                 "windows, or work with several distinct verifiable outcomes, call start_task early. "
                 "Infer the objective and write the initial checklist yourself from the user's request. "
@@ -242,10 +291,29 @@ class AgentTaskTools:
             instruction += (
                 " Check relevant terminal_jobs with terminal_job_status. They were already started in this task."
             )
+        if self.active and self.state.get("earlier_terminal_results"):
+            instruction += " Use list_task_results to recover prior terminal evidence before repeating a check."
         return instruction + "\n\n" + json.dumps(self.state, ensure_ascii=False)
 
     def call(self, name: str, arguments: dict) -> str:
+        if self.needs_goal_start and name != START_TASK:
+            return "Save the user's explicit Goal with start_task before using other tools."
         url = os.environ.get("GATEWAY_URL", "http://localhost:8081")
+        if name in HISTORY_REQUESTS or name in GOAL_RESULT_REQUESTS:
+            result_lookup = name in GOAL_RESULT_REQUESTS
+            area = "task-results" if result_lookup else "chat-history"
+            description = "Goal result" if result_lookup else "conversation history"
+            if not self.accept_turn_inputs or (result_lookup and not self.active):
+                return f"{description.capitalize()} is unavailable for this turn."
+            operation = (GOAL_RESULT_REQUESTS if result_lookup else HISTORY_REQUESTS)[name][0]
+            response = httpx.post(
+                f"{url}/internal/{area}/{self.conversation_id}/{operation}",
+                headers={"X-Task-Token": self.token}, json=arguments, timeout=15, trust_env=False,
+            )
+            if response.is_error:
+                return f"Error reading {description} ({response.status_code}). {_gateway_error(response)}"
+            data_name = "Goal result" if result_lookup else "conversation data"
+            return f"Saved {data_name} for reference only.\n" + json.dumps(response.json(), ensure_ascii=False)
         path = {
             START_TASK: "task-start",
             RESUME_TASK: "task-reopen",
@@ -257,9 +325,10 @@ class AgentTaskTools:
             headers={"X-Task-Token": self.token},
             json=arguments,
             timeout=10,
+            trust_env=False,
         )
         if response.is_error:
-            return f"Task operation failed: {response.json().get('detail', response.status_code)}"
+            return f"Task operation failed: {_gateway_error(response)}"
         result = response.json()
         if name == READ_TASK_REQUEST:
             text = result["text"]
@@ -272,6 +341,8 @@ class AgentTaskTools:
                 output += f"\n\nRead from offset {result['next_offset']} to continue."
             return output
         self.state = result["task_state"]
+        if name == START_TASK:
+            self.require_goal_start = False
         return {
             START_TASK: "Task and checklist saved. Proceed with the first item.",
             RESUME_TASK: "Task resumed. Proceed with the first unverified item.",

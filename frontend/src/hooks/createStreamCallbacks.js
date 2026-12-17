@@ -15,6 +15,7 @@ export function createStreamCallbacks({
   overrides = {},
   onMessagesRefresh = null,
   onFirstSse = null,
+  onGoalRun = null,
   onStreamEnd = null,
   onQueuedInputSent = null,
   ensureAssistantTail = false,
@@ -167,6 +168,7 @@ export function createStreamCallbacks({
     onError: forCurrentView(overrides.onError || onError),
     onSubagentEvent: forCurrentView(overrides.onSubagentEvent || onSubagentEvent),
     onDelta: forCurrentView(overrides.onDelta || onDelta),
+    onGoalRun: onGoalRun ? forCurrentView(onGoalRun) : undefined,
     onConversationId: forCurrentView(overrides.onConversationId || ((id) => { if (id) setConversationId(id) })),
   };
 }

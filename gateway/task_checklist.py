@@ -9,10 +9,14 @@ from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, Field, ValidationError
+from src.goal_acceptance import explicit_acceptance, unquoted_instruction_lines
+from src.goal_result import GoalResultAnchor, MAX_GOAL_RESULTS
+from src.history_reference import HistoryAnchor
 from src.message_provenance import TURN_INPUT_RECEIPT
 
 from src.task_checklist import TaskCheckpointUpdate, TaskCriteriaChange, TaskEdit, TaskItem, TaskProgress, TaskResume, TaskStart
 from gateway.attached_files import strip_attached_files
+from gateway.goal_activity import GoalActivity, record_goal_activity
 from gateway.task_instruction_display import strip_task_instruction
 
 logger = logging.getLogger(__name__)
@@ -77,10 +81,20 @@ class TaskConflict(ValueError):
     pass
 
 
+def labelled_acceptance(request: str) -> list[str] | None:
+    try:
+        return explicit_acceptance(strip_attached_files(strip_task_instruction(request)))
+    except ValueError as exc:
+        raise TaskConflict(str(exc)) from exc
+
+
 class TaskSteeringEntry(BaseModel):
     content: str
     receipt: str | None = None
     applied_to: str | None = None
+    accepted_conversation_id: str | None = None
+    accepted_run_id: str | None = None
+    payload_digest: str | None = None
 
     def as_message(self) -> dict:
         message = {"role": "user", "content": self.content}
@@ -96,6 +110,8 @@ class TaskChecklist(BaseModel):
     workspace: str
     conversation_ids: list[str] = Field(min_length=1)
     progress: TaskProgress
+    evidence_sources: dict[str, HistoryAnchor] = Field(default_factory=dict)
+    activity: GoalActivity = Field(default_factory=GoalActivity)
     status: Literal["paused", "active", "completed"] = "paused"
     reason: str = ""
     handoff: str = ""
@@ -104,6 +120,7 @@ class TaskChecklist(BaseModel):
     latest_steering: str = ""
     steering_entries: list[TaskSteeringEntry] = Field(default_factory=list)
     terminal_jobs: list[str] = Field(default_factory=list)
+    result_references: list[GoalResultAnchor] = Field(default_factory=list, max_length=MAX_GOAL_RESULTS)
     options: TaskResume = Field(default_factory=TaskResume)
     started: bool = False
     stalled: int = 0
@@ -144,14 +161,17 @@ class TaskChecklist(BaseModel):
         return history[:boundary], history[boundary:]
 
     def public(self) -> dict:
-        return {
+        result = {
             **self.model_dump(exclude={
                 "conversation_ids", "options", "stalled", "handoff", "steering", "started", "request", "latest_steering",
-                "terminal_jobs", "steering_entries", "criteria_initialized", "criteria_change_index", "work_observations",
-                "generation",
+                "terminal_jobs", "result_references", "steering_entries", "criteria_initialized", "criteria_change_index", "work_observations",
+                "generation", "evidence_sources", "activity",
             }),
             "conversation_id": self.conversation_id,
         }
+        if self.evidence_sources:
+            result["evidence_sources"] = self.model_dump(include={"evidence_sources"})["evidence_sources"]
+        return result
 
     def prompt_state(self) -> dict:
         state = self.model_dump(include={
@@ -171,6 +191,10 @@ class TaskChecklist(BaseModel):
             state["latest_steering_length"] = len(applied[-1].content)
         if self.terminal_jobs:
             state["terminal_jobs"] = self.terminal_jobs
+        if any(ref.conversation_id in self.conversation_ids[:-1] for ref in self.result_references):
+            state["earlier_terminal_results"] = True
+        if self.evidence_sources:
+            state.update(self.model_dump(include={"evidence_sources"}))
         return state
 
 
@@ -180,6 +204,7 @@ class TaskChecklistStore:
     def __init__(self, directory: Path, write_json, read_messages: Callable[[str], list[dict]]):
         self.directory = directory
         self.write_json = write_json
+        self.by_id: dict[str, TaskChecklist] = {}
         self.by_conversation: dict[str, dict[str, TaskChecklist]] = {}
         for path in directory.glob("*.json"):
             try:
@@ -204,11 +229,18 @@ class TaskChecklistStore:
         tasks = self.by_conversation.get(conversation_id, {})
         return max(tasks.values(), key=lambda task: task.generation, default=None)
 
+    def find(self, goal_id: str) -> TaskChecklist | None:
+        return self.by_id.get(goal_id)
+
+    def list_for_workspace(self, workspace: str) -> list[TaskChecklist]:
+        return [task for task in self.by_id.values() if task.workspace == workspace]
+
     def list_for_conversation(self, conversation_id: str) -> list[TaskChecklist]:
         return sorted(self.by_conversation.get(conversation_id, {}).values(),
                       key=lambda task: task.generation, reverse=True)
 
     def _index(self, task: TaskChecklist) -> None:
+        self.by_id[task.id] = task
         for cid in task.conversation_ids:
             self.by_conversation.setdefault(cid, {})[task.id] = task
 
@@ -249,9 +281,12 @@ class TaskChecklistStore:
         existing = self.get(conversation_id)
         if existing and (existing.status != "completed" or existing.conversation_id != conversation_id):
             raise TaskConflict("A saved task already exists in this conversation.")
-        if any(criterion not in request for criterion in plan.criteria):
+        explicit = labelled_acceptance(request)
+        if explicit is not None and plan.criteria and plan.criteria != explicit:
+            raise TaskConflict("Use the complete labelled acceptance list in its original order and wording.")
+        if explicit is None and any(criterion not in request for criterion in plan.criteria):
             raise TaskConflict("Quote each acceptance condition verbatim from the user's task request.")
-        criteria = list(dict.fromkeys(plan.criteria or plan.items))
+        criteria = explicit if explicit is not None else list(dict.fromkeys(plan.criteria or plan.items))
         return self._create(TaskChecklist(
             id=str(uuid.uuid4()), objective=plan.objective, criteria=criteria, workspace=workspace,
             conversation_ids=[conversation_id], progress=self._initial_progress(plan, criteria),
@@ -268,8 +303,12 @@ class TaskChecklistStore:
         steering = _append_scope_excerpt(task.steering, request)
         return {"steering": steering, "latest_steering": request, "steering_entries": [*entries, entry]}
 
-    def queue_steering(self, task: TaskChecklist, content: str, receipt: str) -> TaskChecklist:
-        changes = self._append_steering(task, TaskSteeringEntry(content=content, receipt=receipt))
+    def queue_steering(self, task: TaskChecklist, content: str, receipt: str, *,
+                       accepted_conversation_id: str | None = None, accepted_run_id: str | None = None,
+                       payload_digest: str | None = None) -> TaskChecklist:
+        changes = self._append_steering(task, TaskSteeringEntry(content=content, receipt=receipt,
+                                        accepted_conversation_id=accepted_conversation_id,
+                                        accepted_run_id=accepted_run_id, payload_digest=payload_digest))
         return self.save(task, **changes) if changes else task
 
     @staticmethod
@@ -286,7 +325,8 @@ class TaskChecklistStore:
             raise TaskConflict("Quote the actual user direction after it has reached this task.")
         # A short substring of a negated sentence is still part of that sentence.
         clauses = []
-        for sentence in _SENTENCE_BOUNDARY.split(source):
+        instructions = "\n".join(line or "" for line in unquoted_instruction_lines(source))
+        for sentence in _SENTENCE_BOUNDARY.split(instructions):
             sentence = sentence.strip()
             if (sentence.endswith(("?", "？")) or _CONDITIONAL.match(sentence)
                     or _LEADING_NEGATION.match(sentence)):
@@ -307,7 +347,10 @@ class TaskChecklistStore:
                     or not re.search(subject, removal.criterion, re.I)
                     or not any(_directly_waives(clause, subject) for clause in clauses)):
                 raise TaskConflict("Quote the explicit withdrawal of each removed user criterion.")
-        if any(label not in change.quote for label in change.add):
+        labelled = labelled_acceptance(source) if change.replace else None
+        if labelled is not None and labelled != change.add:
+            raise TaskConflict("Use the complete replacement acceptance list in its original order and wording.")
+        if any(label not in change.quote or label not in instructions for label in change.add):
             raise TaskConflict("Quote the new acceptance conditions verbatim in the saved user direction.")
         withdrawn = {item.criterion for item in change.withdraw}
         keep = [] if change.replace else [label for label in task.criteria if label not in withdrawn]
@@ -359,19 +402,29 @@ class TaskChecklistStore:
         return TaskProgress(items=[TaskItem(text=text) for text in labels])
 
     def _create(self, task: TaskChecklist) -> TaskChecklist:
-        self.write_json(self.directory / f"{task.id}.json", task.model_dump())
+        task = task.model_copy(update={"activity": record_goal_activity(None, task)})
+        self.write_json(self.directory / f"{task.id}.json", task.model_dump(mode="json"))
         self._index(task)
         return task
 
     def save(self, task: TaskChecklist, **changes) -> TaskChecklist:
+        current = self.find(task.id)
+        if current is None or current.revision != task.revision:
+            raise TaskConflict("The checklist has changed. Reload it before saving.")
         updated = task.model_copy(update={**changes, "revision": task.revision + 1})
-        self.write_json(self.directory / f"{updated.id}.json", updated.model_dump())
+        if "progress" in changes and "evidence_sources" not in changes:
+            previous = {item.text: item.evidence for item in task.progress.items}
+            updated.evidence_sources = {item.text: task.evidence_sources[item.text] for item in updated.progress.items
+                                        if item.evidence and previous.get(item.text) == item.evidence
+                                        and item.text in task.evidence_sources}
+        updated.activity = record_goal_activity(task, updated)
+        self.write_json(self.directory / f"{updated.id}.json", updated.model_dump(mode="json"))
         self._index(updated)
         for cid in set(task.conversation_ids) - set(updated.conversation_ids):
             self._unindex(cid, task.id)
         return updated
 
-    def edit(self, conversation_id: str, edit: TaskEdit, workspace: str) -> TaskChecklist:
+    def edit(self, conversation_id: str, edit: TaskEdit, workspace: str, *, new_goal_id: str | None = None) -> TaskChecklist:
         task = self.get(conversation_id)
         if task and (task.conversation_id != conversation_id or task.status == "active"):
             raise TaskConflict("Pause the task and edit it from its current conversation.")
@@ -394,7 +447,7 @@ class TaskChecklistStore:
             return self.save(task, objective=edit.objective, criteria=criteria, progress=progress, criteria_initialized=True,
                              status="paused", reason="", handoff="", steering="", stalled=0)
         task = TaskChecklist(
-            id=str(uuid.uuid4()), objective=edit.objective, criteria=criteria, workspace=workspace,
+            id=new_goal_id or str(uuid.uuid4()), objective=edit.objective, criteria=criteria, workspace=workspace,
             conversation_ids=[conversation_id], progress=progress, criteria_initialized=True,
         )
         return self._create(task)
@@ -429,8 +482,15 @@ class TaskChecklistStore:
             checkpoint=task.progress.checkpoint if update.checkpoint is None else update.checkpoint,
             blocker=task.progress.blocker if update.blocker is None else update.blocker,
         )
-        if task.progress != progress or amendment:
-            return self.save(task, progress=progress, **amendment)
+        sources = {label: reference for label, reference in task.evidence_sources.items()
+                   if label in items and label in previous and items[label].evidence
+                   and items[label].evidence == previous[label].evidence}
+        for label, reference in update.evidence_sources.items():
+            if label not in items or not items[label].evidence:
+                raise TaskConflict("Save an observed result before linking its source to a checklist item.")
+            sources[label] = reference
+        if task.progress != progress or amendment or task.evidence_sources != sources:
+            return self.save(task, progress=progress, evidence_sources=sources, **amendment)
         return task
 
     def remove_conversation(self, conversation_id: str) -> None:
@@ -441,3 +501,4 @@ class TaskChecklistStore:
             else:
                 (self.directory / f"{task.id}.json").unlink(missing_ok=True)
                 self._unindex(conversation_id, task.id)
+                del self.by_id[task.id]

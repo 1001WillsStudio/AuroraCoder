@@ -45,7 +45,7 @@ export default function SettingsPanel({ isOpen, onClose }) {
    *  Must be kept in sync with MODEL_PROVIDERS in src/config.py. */
   const BUILTIN_PROVIDERS = [
     { id: 'deepseek', name: 'DeepSeek', base_url: 'https://api.deepseek.com/v1', builtin: true },
-    { id: 'opencode', name: 'OpenCode', base_url: 'https://opencode.ai/zen/go/v1', builtin: true },
+    { id: 'opencode', name: 'OpenCode Go', base_url: 'https://opencode.ai/inference/go/openai/v1', builtin: true },
     { id: 'nvidia',  name: 'NVIDIA NIM', base_url: 'https://integrate.api.nvidia.com/v1', builtin: true },
   ]
 
@@ -742,6 +742,17 @@ export default function SettingsPanel({ isOpen, onClose }) {
                 </div>
                 <div className="settings-field-row" style={{ marginTop: 12 }}>
                   <div className="settings-field-col">
+                    <label htmlFor="context-compaction">{t('agent.contextCompaction')}</label>
+                    <select id="context-compaction" className="settings-input"
+                      value={other.agent?.context_compaction || 'balanced'}
+                      onChange={e => setOther('agent', 'context_compaction', e.target.value)}>
+                      <option value="balanced">{t('agent.compactionBalanced')}</option>
+                      <option value="conservative">{t('agent.compactionConservative')}</option>
+                      <option value="compact">{t('agent.compactionCompact')}</option>
+                      <option value="off">{t('agent.compactionOff')}</option>
+                    </select>
+                  </div>
+                  <div className="settings-field">
                     <label>{t('agent.maxToolConcurrency')}</label>
                     <input className="settings-input" type="number"
                       value={other.agent?.max_tool_concurrency || ''}

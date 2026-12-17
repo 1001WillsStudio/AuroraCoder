@@ -110,6 +110,18 @@ Custom ports: `npx aurora-coder --port 8082 --backend-port 8083`
 
 Run `dev-scripts/another-one.bat` (or `another-one.bat 5`) to spin up an additional isolated instance with auto-incremented ports — useful for running multiple agents side by side.
 
+### Continue a Goal across chats
+
+Open **Goal** from the desktop chat to find saved Goals in the current workspace, review their acceptance checks and activity, or run a paused Goal. Share the `?goal=…` link to return to the same Goal after a handoff. A saved evidence link opens the original message in its source chat.
+
+Use **All history** to search the text of saved chats. You can also ask the agent to find an earlier chat, read an exact message, and cite it against an acceptance check. The Goal keeps its checks, evidence, and accepted directions when the active chat changes. The packaged CLI can follow the same Goal and look up direction receipts. [Desktop demos](docs/demos/README.md) · [Goal CLI](npm-package/README.md#manage-goals-from-the-terminal)
+
+On a saved chat, the branch button next to a later user message opens a new chat with the preceding transcript. The branch has its own chat ID and shares the current workspace files.
+
+History search tries the exact phrase first. If a single-line query contains several words and has no exact match, the desktop looks for messages containing all the keywords. Multiline logs keep their literal line breaks. The agent can browse earlier user messages and assistant answers with `read_conversation_page` and verify a specific passage with `read_conversation`. Search results exclude reasoning, subagent transcripts and raw tool output.
+
+**Conversation context compaction** in Settings defaults to Balanced. It shortens older tool results sent to the model while preserving originals in saved chats and forks. For completed commands with a truncated preview and a log of at most 2,000,000 bytes, the chat also retains the full terminal output. Use `read_current_tool_result` to page through omitted output in the current chat. After a Goal handoff, use `list_task_results` and `read_original_tool_result` to recover a referenced result from an earlier chat.
+
 ---
 
 ## 🧠 Key Innovations
@@ -447,6 +459,8 @@ AuroraCoder gives the LLM **13 built-in tools** via native OpenAI function calli
 | **OpenCode Go** 💰 | `opencode-go` | ✅ | 128K tokens |
 
 Set via `DEFAULT_PROVIDER` in `config.py` or select from the frontend.
+
+To set the reasoning effort for GLM‑5.3 or GLM‑5.3 Flash on OpenCode Go, add `"reasoning_effort": "low"` to that model's entry under `provider_models.opencode` in `settings.json`. Supported values are `low`, `high`, and `max`. Omitting the field uses the provider default. [GLM API reference](https://docs.z.ai/api-reference/llm/chat-completion#body-reasoning-effort)
 
 ### Key Tuning Parameters
 

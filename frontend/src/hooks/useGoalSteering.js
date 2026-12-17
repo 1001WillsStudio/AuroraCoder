@@ -15,7 +15,7 @@ function readOutbox() {
 
 export default function useGoalSteering(conversationId, onUndelivered) {
   const [outbox, setOutbox] = useState(readOutbox)
-  const [received, setReceived] = useState(null)
+  const [outcome, setOutcome] = useState(null)
   const inFlight = useRef(new Set())
   const entries = useRef(outbox)
   const onUndeliveredRef = useRef(onUndelivered)
@@ -43,8 +43,8 @@ export default function useGoalSteering(conversationId, onUndelivered) {
         result = await submitTaskSteering(entry.conversationId, entry)
       }
       persist(entries.current.filter(saved => saved.receipt !== entry.receipt))
-      if (result === 'accepted') setReceived(entry.conversationId)
-      else onUndeliveredRef.current(entry, fallback && result === 'no-goal', result)
+      setOutcome({ conversationId: entry.conversationId, result })
+      if (result !== 'accepted') onUndeliveredRef.current(entry, fallback && result === 'no-goal', result)
     } catch {
       // Keep the outbox entry distinct from draft text until receipt is known.
     } finally {
@@ -62,17 +62,23 @@ export default function useGoalSteering(conversationId, onUndelivered) {
   }, [deliver])
 
   const pending = outbox.find(entry => entry.conversationId === conversationId)
-  const send = (cid, message, attachedFiles) => {
+  const send = (cid, message, attachedFiles, goalRun) => {
     if (!cid || entries.current.some(entry => entry.conversationId === cid)) return false
     const entry = { conversationId: cid, message, attachedFiles, receipt: newConversationId() }
-    setReceived(null)
+    if (goalRun?.conversation_id === cid) {
+      entry.goalId = goalRun.goal_id
+      entry.runId = goalRun.run_id
+    }
+    setOutcome(null)
     persist([...entries.current, entry])
     deliver(entry, true)
     return true
   }
 
   return {
-    pending, send, received: received === conversationId && !!conversationId,
+    pending, send,
+    received: outcome?.conversationId === conversationId && outcome?.result === 'accepted',
+    stale: outcome?.conversationId === conversationId && outcome?.result === 'stale',
     retry: () => pending && deliver(pending, true),
   }
 }
