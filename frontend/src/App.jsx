@@ -23,6 +23,7 @@ import { parseConversationId, syncConversationUrl } from './utils/conversationUr
 import { deletedIdsFromResponse, nextOpenConversationId } from './utils/conversationDelete.js'
 import { pickSidebarProvider } from './utils/sidebarProvider.js'
 import CodePanel from './components/CodePanel'
+import UploadReview from './components/UploadReview'
 import { createStreamCallbacks } from './hooks/createStreamCallbacks'
 import { useFileTracking } from './hooks/useFileTracking'
 import useLanguage from './hooks/useLanguage'
@@ -133,7 +134,7 @@ function App() {
     showCodePanel, setShowCodePanel,
     isLoadingFiles,
     fileTreeRefreshTrigger, setFileTreeRefreshTrigger,
-    isUploading, uploadInputRef,
+    isUploading, uploadInputRef, uploadReview,
     handleFileClose, handleCloseCodePanel,
     handleRefreshFiles, handlePathDeleted, handleFileTreeClick, handleUploadProject,
     setEditedFiles, setClosedFiles,
@@ -941,6 +942,7 @@ function App() {
           onClick={() => setSidebarOpen(false)}
         />
       )}
+      {uploadReview && <UploadReview {...uploadReview} />}
       <Sidebar
         theme={theme}
         onToggleTheme={toggleTheme}

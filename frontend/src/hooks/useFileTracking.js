@@ -39,6 +39,7 @@ export function useFileTracking(conversationId, messages, isStreaming) {
   const [showCodePanel, setShowCodePanel] = useState(false)
   const [fileTreeRefreshTrigger, setFileTreeRefreshTrigger] = useState(0)
   const [isUploading, setIsUploading] = useState(false)
+  const [uploadReview, setUploadReview] = useState(null)
   const uploadInputRef = useRef(null)
   const diffAbortRef = useRef(null)
   const editedFilesRef = useRef(editedFiles)
@@ -257,8 +258,16 @@ export function useFileTracking(conversationId, messages, isStreaming) {
     if (!fileList || fileList.length === 0) return
     setIsUploading(true)
     try {
-      await uploadWorkspace(fileList)
-      setFileTreeRefreshTrigger(prev => prev + 1)
+      const result = await uploadWorkspace(Array.from(fileList), plan => new Promise(resolve => {
+        setUploadReview({
+          plan,
+          onDecision(paths) {
+            setUploadReview(null)
+            resolve(paths)
+          },
+        })
+      }))
+      if (result) setFileTreeRefreshTrigger(prev => prev + 1)
     } catch (err) {
       console.error('Upload failed:', err)
       alert('Upload failed: ' + err.message)
@@ -277,6 +286,7 @@ export function useFileTracking(conversationId, messages, isStreaming) {
     isLoadingFiles,
     fileTreeRefreshTrigger,
     isUploading,
+    uploadReview,
     uploadInputRef,
     handleFileClose,
     handleCloseCodePanel,

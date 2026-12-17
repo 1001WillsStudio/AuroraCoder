@@ -638,64 +638,15 @@ export async function discoverProviderModels(providerId) {
   return response.json()
 }
 
-/**
- * Upload a folder to the workspace (the user selects a folder via webkitdirectory).
- *
- * The entire folder is compressed into a single zip archive client-side, then
- * sent as one file.  This avoids Starlette's per-request multipart limits
- * (max_files, max_part_size) and drastically cuts upload size/time.
- *
- * Respects .gitignore: if the selected folder contains a .gitignore,
- * matched paths are excluded.  .git/ is always included so the agent
- * can use git in the workspace.
- *
- * Multiple projects can be uploaded — each lands in its own subfolder
- * under the workspace (named after the selected folder).
- *
- * @param {FileList} fileList - Files from a webkitdirectory input
- */
-export async function uploadWorkspace(fileList) {
-  const [{ default: JSZip }, { default: ignore }] = await Promise.all([
-    import('jszip'),
-    import('ignore'),
-  ])
-
-  const files = Array.from(fileList)
-
-  // Derive the project folder name from the first file's path
-  // webkitRelativePath is "FolderName/sub/path/file.ext"
-  const projectName = (files[0]?.webkitRelativePath || '').split('/')[0] || 'project'
-
-  // Find root .gitignore
-  let gitignoreContent = ''
-  for (const file of files) {
-    const parts = (file.webkitRelativePath || file.name).split('/')
-    if (parts.length === 2 && parts[1] === '.gitignore') {
-      gitignoreContent = await file.text()
-      break
-    }
-  }
-
-  const ig = ignore()
-  if (gitignoreContent) ig.add(gitignoreContent)
-
-  // Build zip — read files in parallel batches for speed
+/** Review exclusions first, then send a single authenticated ZIP in bounded read batches. */
+export async function uploadWorkspace(fileList, review) {
+  const { workspaceUploadEntries } = await import('../utils/workspaceUpload.js')
+  const selection = await workspaceUploadEntries(fileList, review)
+  if (!selection) return null
+  const { projectName, entries: toZip } = selection
+  const { default: JSZip } = await import('jszip')
   const zip = new JSZip()
   const BATCH = 200
-  const toZip = []
-
-  for (const file of files) {
-    const rel = file.webkitRelativePath || file.name
-    const inProject = rel.split('/').slice(1).join('/')
-    if (!inProject) continue
-
-    // .git/ is always included so the agent has full git history
-    if (!inProject.startsWith('.git/') && inProject !== '.git') {
-      if (ig.ignores(inProject)) continue
-    }
-
-    toZip.push({ inProject, file })
-  }
 
   for (let i = 0; i < toZip.length; i += BATCH) {
     const batch = toZip.slice(i, i + BATCH)
@@ -720,7 +671,7 @@ export async function uploadWorkspace(fileList) {
     const err = await response.json().catch(() => ({ detail: 'Upload failed' }))
     throw new Error(err.detail || `HTTP error! status: ${response.status}`)
   }
-    return response.json()
+  return response.json()
 }
 
 // ============================================================================

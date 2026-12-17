@@ -20,7 +20,7 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci --prefix frontend --ignore-scripts
-      - run: node --test tests/test_dev_proxy.mjs tests/test_history_search.mjs
+      - run: node --test tests/test_dev_proxy.mjs tests/test_history_search.mjs tests/test_workspace_upload.mjs
       - run: node tests/test_mergePanelFiles.mjs
       - run: npm run build --prefix frontend
 
